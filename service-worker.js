@@ -1,13 +1,12 @@
 const CACHE_PREFIX = "escape-erezee-";
-const CACHE_NAME = CACHE_PREFIX + "v202";
+const CACHE_NAME = CACHE_PREFIX + "v203";
 const APP_SHELL = [
   "./index.html",
-  "./styles.css?v=202",
-  "./app.js?v=202",
-  "./image-fallback.js?v=202",
+  "./styles.css?v=203",
+  "./app.js?v=203",
+  "./image-fallback.js?v=203",
   "./manifest.webmanifest",
   "./assets/icon.svg",
-  "./assets/logo-stock-sevrin-v90.jpg?v=157",
 ];
 const shellUrls = new Set(APP_SHELL.map((file) => new URL(file, self.registration.scope).href));
 const homePaths = new Set([

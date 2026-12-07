@@ -108,6 +108,11 @@ test("public assets revalidate and an existing team keeps its activation", async
   assert.equal((await get("/suivi.js?v=202")).status, 200);
   assert.equal((await get("/image-bank.js?v=202")).status, 200);
   assert.equal((await get("/blog/")).status, 200);
+  const routePage = await get("/parcours/parcours-test.html");
+  assert.equal(routePage.status, 200);
+  const routePageHtml = await routePage.text();
+  assert.match(routePageHtml, /35,00 € par équipe/);
+  assert.match(routePageHtml, /href="\/index\.html\?parcours=route-test#shop"/);
   assert.equal((await get("/package.json")).status, 404);
   assert.equal((await get("/data/escape-data.json")).status, 404);
   const siteConfig = await (await get("/api/public/site-config")).json();

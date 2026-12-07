@@ -45,6 +45,8 @@ const els = {
   checkoutCodes: $("#checkout-result-codes"),
   checkoutRetry: $("#checkout-retry"),
   checkoutDismiss: $("#checkout-dismiss"),
+  homeAdventures: $("#home-adventures"),
+  homeAdventureList: $("#home-adventure-list"),
   shopList: $("#shop-list"),
   shopEmpty: $("#shop-empty"),
   shopRetry: $("#shop-retry"),
@@ -1146,9 +1148,10 @@ function createId(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function setHashView() {
+function setHashView({ focusContent = false } = {}) {
   const requestedView = location.hash.replace("#", "");
   const view = ["home", "shop", "player", "admin"].includes(requestedView) ? requestedView : "home";
+  document.body.dataset.activeView = view;
   Object.entries(els.views).forEach(([name, element]) => {
     element.classList.toggle("is-active", name === view);
   });
@@ -1164,6 +1167,13 @@ function setHashView() {
     });
   }
   render();
+  if (focusContent && requestedView === view) {
+    const heading = Array.from(els.views[view].querySelectorAll("h1")).find((item) => item.getClientRects().length);
+    const target = heading || $("#main-content");
+    target.setAttribute("tabindex", "-1");
+    target.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }
 }
 
 function showToast(message) {
@@ -1901,6 +1911,7 @@ function startTicker() {
 }
 
 function render() {
+  if (els.views.home.classList.contains("is-active")) renderHomeAdventures();
   renderPlayer();
   renderAdmin();
 }
@@ -1922,6 +1933,8 @@ const commerceCopy = {
   ready: ["J’ai vérifié les informations pratiques", "I’ve checked the practical information", "Ik heb de praktische informatie nagelezen"],
   confirmReadiness: ["Confirmez les informations pratiques avant de réserver.", "Confirm the practical information before booking.", "Bevestig de praktische informatie voordat je boekt."],
   book: ["Réserver ce parcours", "Book this adventure", "Boek dit avontuur"],
+  pay: ["Continuer vers le paiement", "Continue to payment", "Verder naar betalen"],
+  unavailable: ["Réservation indisponible", "Booking unavailable", "Boeken niet beschikbaar"],
   soldOut: ["Ce parcours est indisponible à la réservation.", "This adventure is unavailable to book.", "Dit avontuur kan momenteel niet worden geboekt."],
   priceChanged: ["Le tarif a changé. Vérifiez le nouveau total avant de réserver.", "The price has changed. Check the new total before booking.", "De prijs is gewijzigd. Controleer het nieuwe totaal voordat je boekt."],
   checkoutPreparing: ["Ouverture du paiement sécurisé…", "Opening secure checkout…", "Veilige betaalpagina openen…"],
@@ -1946,6 +1959,28 @@ function commerceText(key) {
   return commerceCopy[key][index];
 }
 
+function renderHomeAdventures() {
+  const routes = initialShopServerSyncPending ? [] : getShopRoutes().filter((route) => getRoutePrice(route) > 0).slice(0, 3);
+  els.homeAdventures.hidden = !routes.length;
+  els.homeAdventureList.innerHTML = routes.map((route) => {
+    const cover = getRouteCoverImage(route);
+    const query = new URLSearchParams({ lang: escapeI18nLanguage(), parcours: route.id });
+    return `
+      <a class="adventure-preview" href="?${escapeHtml(query.toString())}#shop">
+        <div class="adventure-preview-cover">${cover ? `<img src="${escapeHtml(cover.dataUrl)}" alt="" loading="lazy" decoding="async" />` : ""}</div>
+        <div class="adventure-preview-copy">
+          <p>${escapeHtml(route.area || "Érezée")}</p>
+          <h3>${escapeHtml(route.title)}</h3>
+          <div class="adventure-preview-meta">
+            <span>${Number(route.duration) || 90} min</span>
+            <span>${escapeHtml(formatRouteDistance(route))}</span>
+            <span>${formatPrice(getRoutePrice(route))} ${commerceText("unit")}</span>
+          </div>
+        </div>
+      </a>`;
+  }).join("");
+}
+
 function renderShop() {
   if (!els.shopList || !els.shopEmpty) return;
   const loading = initialShopServerSyncPending && !initialShopServerSyncFailed;
@@ -1958,12 +1993,16 @@ function renderShop() {
     return;
   }
   const routes = getShopRoutes();
+  const preferredRouteId = new URLSearchParams(location.search).get("parcours");
+  const preferredIndex = routes.findIndex((route) => route.id === preferredRouteId);
+  if (preferredIndex > 0) routes.unshift(...routes.splice(preferredIndex, 1));
   const selections = new Map(Array.from(els.shopList.querySelectorAll("[data-shop-route]"), (form) => [
     form.dataset.shopRoute,
     {
       teams: form.elements.players.value,
       ready: form.querySelector("[data-shop-ready-v143]")?.checked,
       preparationOpen: form.querySelector("details")?.open,
+      bookingOpen: form.closest(".shop-reservation").open,
     },
   ]));
   els.shopEmpty.textContent = initialShopServerSyncFailed ? commerceText("catalogOffline")
@@ -1978,12 +2017,11 @@ function renderShop() {
       const coverImage = getRouteCoverImage(route);
       const selection = selections.get(route.id);
       const teamCount = Math.min(20, Math.max(1, Math.trunc(Number(selection?.teams)) || 1));
+      const bookingOpen = selection?.bookingOpen ?? (route.id === preferredRouteId);
       return `
         <article class="shop-route-card">
           <div class="shop-route-visual ${coverImage ? "has-image" : ""}" aria-hidden="true">
             ${coverImage ? `<img src="${escapeHtml(coverImage.dataUrl)}" alt="" loading="lazy" decoding="async" />` : ""}
-            <span>${escapeHtml(route.area || "Erez\u00e9e")}</span>
-            <strong>${escapeHtml(distance)}</strong>
           </div>
           <div class="shop-route-copy">
             <span class="shop-badge">${escapeHtml(route.area || "Erez\u00e9e")}</span>
@@ -1995,8 +2033,12 @@ function renderShop() {
               <span class="metric">${route.puzzles?.length || 0} ${route.puzzles?.length === 1 ? "énigme" : "énigmes"}</span>
             </div>
           </div>
-          <form class="shop-buy-form" data-shop-route="${escapeHtml(route.id)}">
-            <p class="shop-unit-price">${formatPrice(price)} ${commerceText("unit")}</p>
+          ${price > 0 ? `<details class="shop-reservation"${bookingOpen ? " open" : ""}>
+            <summary>
+              <span class="shop-reservation-rate"><strong>${formatPrice(price)}</strong> ${commerceText("unit")}</span>
+              <span class="shop-reservation-action">${commerceText("book")}</span>
+            </summary>
+            <form class="shop-buy-form" data-shop-route="${escapeHtml(route.id)}">
             <label class="shop-team-field">
               <span>${commerceText("teams")}</span>
               <input name="players" type="number" min="1" max="20" value="${teamCount}" inputmode="numeric" required data-shop-player-count="${escapeHtml(route.id)}" />
@@ -2019,9 +2061,10 @@ function renderShop() {
               <input type="checkbox" data-shop-ready-v143${selection?.ready ? " checked" : ""} />
               <span>${commerceText("ready")}</span>
             </label>
-            <button class="primary-button full-button" type="submit"${price > 0 ? "" : " disabled"}>${commerceText("book")}</button>
+            <button class="primary-button full-button" type="submit">${commerceText("pay")}</button>
             <p class="form-message" role="status" data-shop-message="${escapeHtml(route.id)}"></p>
-          </form>
+            </form>
+          </details>` : `<p class="shop-reservation-unavailable">${commerceText("unavailable")}</p>`}
         </article>
       `;
     })
@@ -5612,7 +5655,7 @@ function bindEvents() {
   els.checkoutRetry.addEventListener("click", handleCheckoutReturn);
   els.checkoutDismiss.addEventListener("click", dismissCheckoutResult);
   window.addEventListener("hashchange", () => {
-    setHashView();
+    setHashView({ focusContent: true });
     if (isAdminRouteActive() || adminFullDataLoadedV191) syncDataFromServer();
     else if (location.hash === "#player") restorePlayerSessionFromServer();
     if (location.hash === "#player" && !checkoutReturn) handleCheckoutReturn();
@@ -7295,8 +7338,7 @@ function escapeI18nEnsureSwitcher() {
     switcher.innerHTML = ESCAPE_I18N_LANGS.map((lang) =>
       '<button type="button" data-lang="' + lang.id + '" title="' + lang.name + '">' + lang.label + '</button>',
     ).join("");
-    const brand = nav.querySelector(".brand");
-    (brand || nav).insertAdjacentElement(brand ? "afterend" : "afterbegin", switcher);
+    (document.querySelector("#site-header-language") || nav).append(switcher);
     switcher.addEventListener("click", (event) => {
       const button = event.target.closest("[data-lang]");
       if (!button) return;
@@ -7316,6 +7358,7 @@ function escapeI18nSetLanguage(lang, options = {}) {
   localStorage.setItem(ESCAPE_I18N_LANG_KEY, nextLang);
   escapeI18nMaps = null;
   if (options.rerender) {
+    if (els.views.home.classList.contains("is-active")) renderHomeAdventures();
     if (typeof renderShop === "function") renderShop();
     if (typeof renderPlayer === "function") renderPlayer();
   }
@@ -10520,7 +10563,6 @@ if (typeof renderFinishPanel === "function" && !window.__reviewRoutineFinishWrap
       shell.className = "admin-workspace-v172";
       shell.innerHTML = [
         '<div class="admin-workspace-head-v172">',
-          '<div><p class="section-label">Poste de pilotage</p><h2>Gestion organisee</h2></div>',
           '<nav class="admin-workspace-tabs-v172" aria-label="Sections gestion">' + zones.map(function (zone) { return '<button type="button" data-admin-zone-tab-v172="' + zone.id + '">' + esc(zone.label) + '</button>'; }).join("") + '</nav>',
         '</div>',
         '<div class="admin-workspace-summary-v172" data-admin-summary-v172></div>',
@@ -10688,20 +10730,6 @@ if (typeof renderFinishPanel === "function" && !window.__reviewRoutineFinishWrap
   }
 
   function enhanceCodeEntry() {
-    const loginPanel = document.querySelector("#login-panel");
-    const form = document.querySelector("#activation-form");
-    if (!loginPanel || !form) return;
-
-    if (!loginPanel.querySelector(".ux-code-helper-v173")) {
-      form.insertAdjacentHTML("beforebegin", [
-        '<div class="ux-code-helper-v173">',
-          '<span>Vous avez deja achete ?</span>',
-          '<strong>Entrez le code recu par email.</strong>',
-          '<a href="#shop">Voir les parcours</a>',
-        '</div>',
-      ].join(""));
-    }
-
     const input = document.querySelector("#activation-code");
     if (input && !input.dataset.uxBoundV173) {
       input.dataset.uxBoundV173 = "1";
@@ -10816,12 +10844,6 @@ if (typeof renderFinishPanel === "function" && !window.__reviewRoutineFinishWrap
           '<button type="button" data-ux-admin-zone-v173="puzzles">Enigmes</button>',
           '<button type="button" data-ux-admin-zone-v173="routes">Parcours</button>',
           '<button type="button" data-ux-admin-zone-v173="overview">Sauvegardes</button>',
-        '</div>',
-        '<div class="ux-admin-routine-v173">',
-          '<strong>Routine conseillee</strong>',
-          '<span>Sauvegarde avant gros changement</span>',
-          '<span>Verifier les equipes en cours</span>',
-          '<span>Copier le code avant assistance</span>',
         '</div>',
       ].join("");
       const head = workspace.querySelector(".admin-workspace-head-v172");

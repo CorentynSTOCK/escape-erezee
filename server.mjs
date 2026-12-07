@@ -2255,12 +2255,7 @@ function getRouteSeoDescription(route) {
 }
 
 function getRouteSeoImage(route, origin) {
-  const searchable = compactText([route?.id, route?.slug, route?.title, route?.publicPath].filter(Boolean).join(" ")).toLowerCase();
-  let imagePath = '/assets/seo/escape-game-ardenne-v158.svg?v=158';
-  if (searchable.includes('vicinal')) imagePath = '/assets/seo/activite-pres-durbuy-v158.svg?v=158';
-  if (searchable.includes('balises') || searchable.includes('blier')) imagePath = '/assets/seo/chasse-tresor-ardenne-v158.svg?v=158';
-  if (searchable.includes('dame') || searchable.includes('soy') || searchable.includes('lettre')) imagePath = '/assets/seo/escape-game-ardenne-v158.svg?v=158';
-  return origin + imagePath;
+  return origin + publicCoverPathV189(route);
 }
 
 function makeJsonLd(value) {
@@ -2297,11 +2292,13 @@ function renderRouteStructuredData(route, origin) {
 function renderRouteSeoPage(route, routes, origin) {
   const canonical = `${origin}${getRoutePublicPath(route)}`;
   const description = getRouteSeoDescription(route);
-  const title = `${route.title} | Escape Erezee`;
+  const title = `${route.title} | Escape Érezée`;
   const image = getRouteSeoImage(route, origin);
-  const duration = Number(route.duration) ? `${Number(route.duration)} minutes` : "Duree variable";
-  const distance = compactText(route.distance) || "Distance indiquee sur place";
-  const price = getRoutePriceCents(route) > 0 ? `${(getRoutePriceCents(route) / 100).toFixed(2).replace(".", ",")} € / personne` : "Prix disponible dans la boutique";
+  const duration = Number(route.duration) ? `${Number(route.duration)} min` : "Durée variable";
+  const distance = compactText(route.distance) || "Distance indiquée sur place";
+  const unitAmount = getRoutePriceCents(route);
+  const price = unitAmount > 0 ? `${(unitAmount / 100).toFixed(2).replace(".", ",")} € par équipe` : "Réservation indisponible";
+  const bookingPath = `/index.html?${new URLSearchParams({ parcours: route.id })}#shop`;
   const otherRoutes = routes
     .filter((item) => item.id !== route.id)
     .map((item) => `<li><a href="${escapeHtml(getRoutePublicPath(item))}">${escapeHtml(item.title)}</a></li>`)
@@ -2324,49 +2321,42 @@ function renderRouteSeoPage(route, routes, origin) {
     <meta property="og:image" content="${escapeHtml(image)}" />
     <meta name="twitter:card" content="summary_large_image" />
     <script type="application/ld+json">${renderRouteStructuredData(route, origin)}</script>
-    <style>
-      :root { color-scheme: light; font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #14201d; background: #f4f7f5; }
-      body { margin: 0; }
-      main { max-width: 920px; margin: 0 auto; padding: 32px 20px 48px; }
-      header, section { margin-bottom: 28px; }
-      .eyebrow { color: #1f6a58; font-size: 0.78rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
-      h1 { margin: 8px 0 12px; font-size: clamp(2rem, 5vw, 3.8rem); line-height: 1.02; }
-      h2 { font-size: 1.35rem; }
-      p, li { font-size: 1.04rem; line-height: 1.65; }
-      img { display: block; width: 100%; max-height: 430px; object-fit: cover; border-radius: 8px; margin: 22px 0; box-shadow: 0 18px 40px rgba(10, 35, 29, 0.13); }
-      .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; padding: 0; list-style: none; }
-      .facts li { border: 1px solid #dce6e1; border-radius: 8px; background: white; padding: 14px; }
-      .facts strong { display: block; font-size: 0.75rem; color: #63736e; text-transform: uppercase; }
-      .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
-      .button { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; border-radius: 8px; padding: 0 18px; color: white; background: #123c32; font-weight: 800; text-decoration: none; }
-      .button.secondary { color: #123c32; background: white; border: 1px solid #b9cbc4; }
-      nav ul { padding-left: 18px; }
-    </style>
+    <link rel="stylesheet" href="/seo-pages.css?v=203" />
   </head>
   <body>
-    <main>
-      <header>
-        <p class="eyebrow">Escape game exterieur a Erezee</p>
-        <h1>${escapeHtml(route.title)}</h1>
-        <p>${escapeHtml(description)}</p>
-        <img src="${escapeHtml(image)}" alt="" loading="eager" decoding="async" fetchpriority="high" />
-        <div class="actions">
-          <a class="button" href="${origin}/index.html#shop">Reserver ce parcours</a>
-          <a class="button secondary" href="${origin}/">Voir la boutique</a>
+    <header class="site-header">
+      <a class="brand" href="/index.html#home">Escape Érezée <span>Stock &amp; Sevrin</span></a>
+      <nav aria-label="Navigation principale">
+        <a href="/blog/">La région</a>
+        <a href="/index.html#player">J’ai déjà un code</a>
+        <a class="reserve-link" href="/index.html#shop">Les parcours</a>
+      </nav>
+    </header>
+    <main class="route-page">
+      <header class="hero route-hero">
+        <div>
+          <p class="eyebrow">${escapeHtml(compactText(route.area) || "Érezée")}</p>
+          <h1>${escapeHtml(route.title)}</h1>
+          <p class="lead">${escapeHtml(description)}</p>
+          <div class="actions">
+            ${unitAmount > 0 ? `<a class="button" href="${escapeHtml(bookingPath)}">Réserver ce parcours</a>` : ""}
+          </div>
         </div>
+        <img src="${escapeHtml(image)}" alt="" loading="eager" decoding="async" fetchpriority="high" />
       </header>
       <section aria-labelledby="infos-parcours">
-        <h2 id="infos-parcours">Informations parcours</h2>
+        <h2 id="infos-parcours">Informations pratiques</h2>
         <ul class="facts">
-          <li><strong>Lieu</strong>${escapeHtml(compactText(route.area) || "Erezee")}</li>
-          <li><strong>Duree</strong>${escapeHtml(duration)}</li>
+          <li><strong>Lieu</strong>${escapeHtml(compactText(route.area) || "Érezée")}</li>
+          <li><strong>Durée</strong>${escapeHtml(duration)}</li>
           <li><strong>Distance</strong>${escapeHtml(distance)}</li>
-          <li><strong>Enigmes</strong>${escapeHtml(String(route.puzzles?.length || 0))} etapes</li>
+          <li><strong>Énigmes</strong>${route.puzzles?.length || 0}</li>
           <li><strong>Tarif</strong>${escapeHtml(price)}</li>
         </ul>
       </section>
-      ${otherRoutes ? `<nav aria-labelledby="autres-parcours"><h2 id="autres-parcours">Autres parcours Escape Erezee</h2><ul>${otherRoutes}</ul></nav>` : ""}
+      ${otherRoutes ? `<nav class="route-more" aria-labelledby="autres-parcours"><h2 id="autres-parcours">Autres parcours</h2><ul class="article-links">${otherRoutes}</ul></nav>` : ""}
     </main>
+    <footer class="site-footer">Stock &amp; Sevrin Escape Games · <a href="mailto:contact@escape-erezee.be">Contact</a></footer>
   </body>
 </html>`;
 }
@@ -4169,14 +4159,13 @@ async function handleAdminLiveV189(request, response) {
 }
 
 function publicCoverPathV189(route) {
-  const searchable = [route?.id, route?.title, route?.area].filter(Boolean).join(" ").toLowerCase();
-  if (searchable.includes("blier") || searchable.includes("balise") || searchable.includes("serment")) {
-    return "/assets/seo/chasse-tresor-ardenne-v158.svg?v=189";
-  }
-  if (searchable.includes("vicinal") || searchable.includes("aisne") || searchable.includes("carnet")) {
-    return "/assets/seo/activite-pres-durbuy-v158.svg?v=189";
-  }
-  return "/assets/seo/escape-game-ardenne-v158.svg?v=189";
+  const optimized = optimizedRouteCoverPathV200(route);
+  if (optimized) return optimized;
+  const title = normalizeLookupValue(route?.title);
+  if (title.includes("vicinal")) return "/assets/home-hero-vicinal-v90.jpg?v=90";
+  if (title.includes("lanterne")) return "/assets/home-hero-ardenne-v88.jpg?v=88";
+  if (title.includes("damedesoy")) return "/assets/experience/observation-patrimoine-640.jpg?v=181";
+  return "/assets/experience/famille-village-640.jpg?v=181";
 }
 
 function publicRouteV189(route) {
