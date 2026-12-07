@@ -6,13 +6,13 @@ Application web pour créer et jouer un escape game extérieur dans la région d
 
 - Espace joueur accessible depuis `index.html#player`.
 - Espace gestion PC accessible depuis `index.html#admin`.
-- Boutique joueur avec prix par personne et affichage automatique des parcours publiés.
+- Boutique joueur avec prix par équipe et affichage automatique des parcours publiés.
 - Connexion joueur par code unique d’activation.
 - Backend local sans dépendance externe avec sauvegarde dans `data/escape-data.json`.
 - Parcours, descriptions, énigmes, équipes, codes, images, indices et progression synchronisés côté serveur quand l’app est lancée via le backend.
 - Mode fichier conservé : si l’app est ouverte directement, elle continue à fonctionner avec le stockage du navigateur.
 - Création et édition du titre, de la zone, de la durée et de la description des parcours.
-- Réglage du prix par personne et de la visibilité boutique pour chaque parcours.
+- Réglage du prix par équipe et de la visibilité boutique pour chaque parcours.
 - Ajout d’une image facultative dans chaque énigme, affichée côté joueur après déblocage, avec visionneuse plein écran et zoom.
 - Timer de partie, progression, indices conditionnels, réponses écrites et validation photo.
 - Carte de terrain avec tuiles OpenStreetMap, position joueur, objectif et rayon de validation.
@@ -34,6 +34,10 @@ Ouvrir ensuite :
 ```text
 http://127.0.0.1:4173/index.html#admin
 ```
+
+Renseignez `ADMIN_PASSWORD` dans l’environnement du processus pour ouvrir la gestion.
+Sur Render, ajoutez la variable dans l’onglet Environment avant de déployer.
+Chaque connexion de gestion dure au maximum 12 heures. Un redémarrage du serveur demande une nouvelle connexion.
 
 Pour tester sur un téléphone, connectez le téléphone au même Wi-Fi que le PC, puis ouvrez l’adresse affichée par le serveur dans la ligne `Téléphone`. Elle ressemble à :
 
@@ -90,7 +94,7 @@ Points importants :
 
 ## Boutique et Stripe
 
-La boutique de l'application affiche uniquement les parcours dont l'option `Visible dans la boutique` est active. Le prix est géré dans la fiche du parcours, sous forme de prix par personne.
+La boutique de l'application affiche uniquement les parcours dont l'option `Visible dans la boutique` est active. Le prix par équipe se règle dans la fiche du parcours.
 
 Pour activer le paiement Stripe, ajouter ces variables dans Render :
 
@@ -108,7 +112,9 @@ Le webhook Stripe doit pointer vers :
 POST https://escape-erezee.be/api/stripe/webhook
 ```
 
-Quand un paiement Stripe Checkout est validé, l'application crée automatiquement un code d'activation pour le parcours acheté. Le retour de paiement affiche le code au client pour qu'il puisse démarrer la partie.
+Abonnez ce webhook aux événements `checkout.session.completed` et `checkout.session.async_payment_succeeded` pour couvrir les paiements immédiats et différés.
+
+Quand Stripe confirme le paiement, l’application crée un code d’activation distinct par équipe. Le retour de paiement permet de récupérer et de copier les codes, et de réessayer si la connexion est interrompue.
 
 Pour envoyer automatiquement le code par e-mail au client, configurer aussi un compte Resend et ajouter :
 

@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
-import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,7 @@ const DATA_FILE = path.join(DATA_DIR, "escape-data.json");
 const DATA_BACKUP_DIR = path.join(DATA_DIR, "backups");
 const MAX_DATA_BACKUPS = 5;
 const MAX_BODY_SIZE = 30 * 1024 * 1024;
-const ADMIN_PASSWORD = globalThis.process?.env?.ADMIN_PASSWORD || "ErezeeGestion-2026!";
+const ADMIN_PASSWORD = globalThis.process?.env?.ADMIN_PASSWORD || "";
 const ODOO_WEBHOOK_SECRET = globalThis.process?.env?.ODOO_WEBHOOK_SECRET || "";
 const STRIPE_SECRET_KEY = globalThis.process?.env?.STRIPE_SECRET_KEY || "";
 const STRIPE_WEBHOOK_SECRET = globalThis.process?.env?.STRIPE_WEBHOOK_SECRET || "";
@@ -20,17 +21,35 @@ const RESEND_API_KEY = globalThis.process?.env?.RESEND_API_KEY || "";
 const MAIL_FROM = globalThis.process?.env?.MAIL_FROM || "";
 const MAIL_REPLY_TO = globalThis.process?.env?.MAIL_REPLY_TO || "";
 const PUBLIC_APP_URL = globalThis.process?.env?.PUBLIC_APP_URL || "https://escape-erezee.be";
+const ON_RENDER = globalThis.process?.env?.RENDER === "true";
 const BACKGROUND_JOBS_DISABLED = /^(1|true|yes)$/i.test(String(globalThis.process?.env?.DISABLE_BACKGROUND_JOBS || ""));
 const ADMIN_COOKIE_NAME = "escape_erezee_admin";
 const ADMIN_SESSION_MAX_AGE = 12 * 60 * 60;
-const ADMIN_SESSION_TOKEN = createHash("sha256")
-  .update(`${ADMIN_PASSWORD}:${globalThis.process?.env?.ADMIN_SESSION_SECRET || DATA_FILE}`)
-  .digest("hex");
+const adminSessions = new Map();
+const adminLoginAttempts = createAttemptLimiter(10, 15 * 60 * 1000);
+const playerAccessAttempts = createAttemptLimiter(20, 5 * 60 * 1000);
+const checkoutAttempts = createAttemptLimiter(30, 60 * 1000);
+const checkoutStatusAttempts = createAttemptLimiter(90, 60 * 1000);
+const MAX_SMALL_JSON_BODY = 4096;
+
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join("; ");
 let dataMutationQueue = Promise.resolve();
 
 const MIME_TYPES = {
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
+  ".avif": "image/avif",
+  ".gif": "image/gif",
+  ".ico": "image/vnd.microsoft.icon",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".js": "text/javascript; charset=utf-8",
@@ -125,34 +144,94 @@ function safeCompare(left, right) {
   return timingSafeEqual(leftBuffer, rightBuffer);
 }
 
-function parseCookies(cookieHeader = "") {
-  return cookieHeader
-    .split(";")
+function adminSessionToken(request) {
+  const prefix = ADMIN_COOKIE_NAME + "=";
+  const cookie = (request.headers.cookie || "").split(";")
     .map((part) => part.trim())
-    .filter(Boolean)
-    .reduce((cookies, part) => {
-      const separatorIndex = part.indexOf("=");
-      if (separatorIndex === -1) return cookies;
-      const name = decodeURIComponent(part.slice(0, separatorIndex));
-      const value = decodeURIComponent(part.slice(separatorIndex + 1));
-      cookies[name] = value;
-      return cookies;
-    }, {});
+    .find((part) => part.startsWith(prefix));
+  const token = cookie?.slice(prefix.length) || "";
+  return /^[a-f0-9]{64}$/.test(token) ? token : "";
+}
+
+function requestClientIp(request) {
+  // Render's edge forwards the client IP set by Cloudflare. Direct local
+  // requests cannot supply their own identity through forwarding headers.
+  const edgeIp = request.headers["cf-connecting-ip"];
+  if (ON_RENDER && typeof edgeIp === "string" && isIP(edgeIp)) return edgeIp;
+  return request.socket.remoteAddress || "unknown";
+}
+
+function createAttemptLimiter(limit, windowMs) {
+  const clients = new Map();
+  let nextPruneAt = 0;
+  return (key) => {
+    const now = Date.now();
+    if (now >= nextPruneAt) {
+      for (const [client, attempts] of clients) {
+        if (attempts.resetAt <= now) clients.delete(client);
+      }
+      nextPruneAt = now + windowMs;
+    }
+
+    let attempts = clients.get(key);
+    if (!attempts || attempts.resetAt <= now) {
+      if (!attempts && clients.size >= 10000) {
+        return { retryAfter: Math.max(1, Math.ceil((nextPruneAt - now) / 1000)) };
+      }
+      attempts = { count: 0, resetAt: now + windowMs };
+      clients.set(key, attempts);
+    }
+    if (attempts.count >= limit) {
+      return { retryAfter: Math.ceil((attempts.resetAt - now) / 1000) };
+    }
+    attempts.count += 1;
+    return {
+      release() {
+        attempts.count -= 1;
+        if (attempts.count === 0 && clients.get(key) === attempts) clients.delete(key);
+      },
+    };
+  };
+}
+
+function allowAttempt(request, response, limiter) {
+  const attempt = limiter(requestClientIp(request));
+  if (!attempt.retryAfter) return attempt;
+  sendJson(response, 429, { message: "Trop de tentatives. Réessayez dans quelques minutes." }, {
+    "Retry-After": String(attempt.retryAfter),
+  });
+  return null;
 }
 
 function isSecureRequest(request) {
   const forwardedProto = String(request.headers["x-forwarded-proto"] || "");
-  return forwardedProto.split(",")[0].trim() === "https" || Boolean(request.socket?.encrypted);
+  return ON_RENDER || forwardedProto.split(",")[0].trim() === "https" || Boolean(request.socket?.encrypted);
 }
 
 function makeAdminCookie(request, value, maxAge) {
   const secure = isSecureRequest(request) ? "; Secure" : "";
-  return `${ADMIN_COOKIE_NAME}=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure}`;
+  return `${ADMIN_COOKIE_NAME}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`;
 }
 
 function isAdminRequest(request) {
-  const cookies = parseCookies(request.headers.cookie);
-  return safeCompare(cookies[ADMIN_COOKIE_NAME], ADMIN_SESSION_TOKEN);
+  const token = adminSessionToken(request);
+  const expiresAt = adminSessions.get(token);
+  if (!expiresAt) return false;
+  if (expiresAt > Date.now()) return true;
+  adminSessions.delete(token);
+  return false;
+}
+
+function createAdminSession(request) {
+  const now = Date.now();
+  adminSessions.delete(adminSessionToken(request));
+  for (const [token, expiresAt] of adminSessions) {
+    if (expiresAt <= now) adminSessions.delete(token);
+  }
+  if (adminSessions.size >= 64) adminSessions.delete(adminSessions.keys().next().value);
+  const token = randomBytes(32).toString("hex");
+  adminSessions.set(token, now + ADMIN_SESSION_MAX_AGE * 1000);
+  return token;
 }
 
 function stableJson(value) {
@@ -406,15 +485,28 @@ function isAdminDataWriteRequest(request) {
   return isAdminRequest(request) && request.headers["x-escape-admin-write"] === "1";
 }
 
-async function readRequestBody(request) {
+class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super("Les données envoyées sont trop volumineuses.");
+  }
+}
+
+function sendBodyError(response, error, message) {
+  if (error instanceof RequestBodyTooLargeError) {
+    sendJson(response, 413, { message: error.message }, { Connection: "close" });
+    return;
+  }
+  sendJson(response, 400, { message });
+}
+
+async function readRequestBody(request, maxSize = MAX_BODY_SIZE) {
+  if (Number(request.headers["content-length"]) > maxSize) throw new RequestBodyTooLargeError();
   const chunks = [];
   let size = 0;
 
-  for await (const chunk of request) {
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > MAX_BODY_SIZE) {
-      throw new Error("Les donnees envoyees sont trop volumineuses.");
-    }
+    if (size > maxSize) throw new RequestBodyTooLargeError();
     chunks.push(chunk);
   }
 
@@ -812,6 +904,7 @@ async function restoreDataBackupByName(rawName) {
   const backup = await readDataBackupByName(rawName);
   const beforeRestoreBackup = await createPreRestoreDataBackup();
   await writeStoredData(backup.data);
+  publicCatalogCacheV189 = null;
   const status = await getDataSafetyStatus();
   return {
     ...status,
@@ -1106,19 +1199,25 @@ async function buildAdminHealthStatusV136() {
   };
 }
 
-async function fileCheckV136(label, relativePath, includes = []) {
-  const filePath = path.join(ROOT_DIR, relativePath);
+async function checkAppShellVersion() {
+  const check = { id: "file-index.html", label: "Accueil et cache de l’application" };
   try {
-    const raw = await readFile(filePath, 'utf8');
-    const missing = includes.filter((needle) => !raw.includes(needle));
+    const [page, worker] = await Promise.all([
+      readFile(path.join(ROOT_DIR, "index.html"), "utf8"),
+      readFile(path.join(ROOT_DIR, "service-worker.js"), "utf8"),
+    ]);
+    const version = page.match(/src="app\.js\?v=(\d+)"/)?.[1];
+    const files = ["app.js", "styles.css", "image-fallback.js"];
+    const matches = version && files.every((file) => (
+      page.includes(`"${file}?v=${version}"`) && worker.includes(`"./${file}?v=${version}"`)
+    ));
     return {
-      id: `file-${relativePath}`,
-      label,
-      status: missing.length ? 'warning' : 'ok',
-      detail: missing.length ? `Contenu attendu absent: ${missing.join(', ')}` : `${relativePath} OK`,
+      ...check,
+      status: matches ? "ok" : "warning",
+      detail: matches ? `L’accueil et le cache utilisent la version ${version}.` : "Les versions des fichiers de l’accueil et du cache diffèrent.",
     };
   } catch {
-    return { id: `file-${relativePath}`, label, status: 'critical', detail: `${relativePath} introuvable ou illisible.` };
+    return { ...check, status: "critical", detail: "Impossible de lire l’accueil ou le service worker." };
   }
 }
 
@@ -1130,7 +1229,7 @@ async function publicUrlCheckV137(label, pathname, includes = []) {
     return { id: `url-${cleanPath}`, label, status: 'warning', detail: 'Verification HTTP indisponible dans ce runtime.' };
   }
   try {
-    const response = await fetch(`${targetUrl}?health=${Date.now()}`, { cache: 'no-store' });
+    const response = await fetch(`${targetUrl}?health=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
     const text = await response.text();
     const missing = includes.filter((needle) => !text.includes(needle));
     const status = response.ok && !missing.length ? 'ok' : response.status >= 500 ? 'critical' : 'warning';
@@ -1151,7 +1250,7 @@ async function publicUrlCheckV137(label, pathname, includes = []) {
 async function runPostDeployChecksV136() {
   const health = await buildAdminHealthStatusV136();
   const staticChecks = await Promise.all([
-    fileCheckV136('Accueil', 'index.html', ['app.js?v=171169968865564463361160059957', 'styles.css?v=171169968865564463361160059957', 'local-seo-structured-data-v143']),
+    checkAppShellVersion(),
     publicUrlCheckV137('Suivi grand ecran', 'suivi.html', ['<!doctype html']),
     publicUrlCheckV137('Sitemap SEO', 'sitemap.xml', ['escape-erezee.be']),
     publicUrlCheckV137('Robots SEO', 'robots.txt', ['Sitemap:']),
@@ -1628,15 +1727,7 @@ async function buildBusinessDashboardV143() {
 
 /* growth-admin-tools-v145 */
 function normalizeReviewsV145(reviews) {
-  const fallback = [
-    { name: 'Sophie', text: 'Super activite en famille, les enfants ont adore !', rating: 5 },
-    { name: 'Julien', text: 'Une belle decouverte de la region tout en s amusant.', rating: 5 },
-    { name: 'Marie', text: 'Parcours clair, nature superbe et enigmes bien dosees.', rating: 5 },
-    { name: 'Nathalie', text: 'Le parcours motive tout le monde a observer les details.', rating: 5 },
-    { name: 'Thomas', text: 'Une activite originale pres de Durbuy, facile a lancer.', rating: 5 },
-    { name: 'Laura', text: 'Tres bon moment dehors, avec juste ce qu il faut de challenge.', rating: 5 },
-  ];
-  return (Array.isArray(reviews) && reviews.length ? reviews : fallback)
+  return (Array.isArray(reviews) ? reviews : [])
     .map((review) => ({ name: compactText(review?.name).slice(0, 80) || 'Client', text: compactText(review?.text).slice(0, 320), rating: Math.min(5, Math.max(1, Math.round(Number(review?.rating) || 5))) }))
     .filter((review) => review.text).slice(0, 6);
 }
@@ -2073,12 +2164,15 @@ function normalizeLookupValue(value) {
 }
 
 function getRequestOrigin(request) {
-  const forwardedProto = compactText(request.headers["x-forwarded-proto"]).split(",")[0].trim();
-  const proto = forwardedProto || (request.socket?.encrypted ? "https" : "http");
-  const host = compactText(request.headers["x-forwarded-host"]).split(",")[0].trim()
-    || compactText(request.headers.host)
-    || "localhost";
-  return `${proto}://${host}`;
+  const protocol = isSecureRequest(request) ? "https:" : "http:";
+  return new URL(`${protocol}//${request.headers.host || "localhost"}`).origin;
+}
+
+function isSameOriginRequest(request) {
+  const site = request.headers["sec-fetch-site"];
+  if (site === "cross-site" || site === "same-site") return false;
+  const origin = request.headers.origin;
+  return !origin || origin === getRequestOrigin(request);
 }
 
 function getRoutePriceCents(route) {
@@ -2433,13 +2527,14 @@ Sitemap: ${origin}/sitemap.xml
   return false;
 }
 
-async function stripeRequest(method, endpoint, params = null) {
+async function stripeRequest(method, endpoint, params = null, idempotencyKey = "") {
   if (!STRIPE_SECRET_KEY) {
     throw new Error("Stripe n'est pas encore configure.");
   }
 
   const options = {
     method,
+    signal: AbortSignal.timeout(12000),
     headers: {
       Authorization: `Bearer ${STRIPE_SECRET_KEY}`,
       "Stripe-Version": "2026-02-25.clover",
@@ -2450,11 +2545,14 @@ async function stripeRequest(method, endpoint, params = null) {
     options.headers["Content-Type"] = "application/x-www-form-urlencoded";
     options.body = params.toString();
   }
+  if (idempotencyKey) options.headers["Idempotency-Key"] = idempotencyKey;
 
   const response = await fetch(`https://api.stripe.com${endpoint}`, options);
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(payload?.error?.message || "Stripe n'a pas accepte la demande.");
+    const error = new Error(payload?.error?.message || "Stripe n'a pas accepte la demande.");
+    error.stripeStatus = response.status;
+    throw error;
   }
   return payload;
 }
@@ -2853,8 +2951,6 @@ async function createOrReuseStripeCode(session) {
       .slice()
       .sort((left, right) => Number(left.orderIndex || 0) - Number(right.orderIndex || 0));
     const activationCodes = orderedCodes.map((item) => item.code).filter(Boolean);
-    const primaryCode = orderedCodes[0];
-
     return {
       status: 200,
       payload: {
@@ -2866,25 +2962,18 @@ async function createOrReuseStripeCode(session) {
         activationCodes,
         routeId: route.id,
         routeTitle: route.title,
-        stripeSessionId: session.id,
-        customerEmail: primaryCode?.customerEmail || null,
-        customerName: primaryCode?.customerName || null,
-        customerFirstName: primaryCode?.customerFirstName || null,
-        customerLastName: primaryCode?.customerLastName || null,
-        customerAddress: primaryCode?.customerAddress || null,
         playerCount: teamCount,
         teamCount,
-        emailSubject: activationCodes.length > 1 ? "Vos codes Escape Erezee" : "Votre code Escape Erezee",
-        emailBody: buildActivationMailBodyForCodesV178(activationCodes, route, primaryCode || {}),
         emailSent: orderedCodes.length > 0 && orderedCodes.every((item) => Boolean(item.confirmationEmailSentAt)),
+        emailConfigured: Boolean(RESEND_API_KEY && MAIL_FROM),
       },
     };
   });
 
-  if (result.status === 200) {
-    const mailResult = await sendConfirmationEmailForStripeOrderV178(result.payload.stripeSessionId);
-    result.payload.emailSent = Boolean(mailResult.sent || result.payload.emailSent);
-    result.payload.emailConfigured = Boolean(mailResult.configured);
+  if (result.status === 200 && result.payload.emailConfigured && !result.payload.emailSent) {
+    sendConfirmationEmailForStripeOrderV178(session.id).catch(() => {
+      console.warn("Envoi différé de la confirmation Stripe. La reprise automatique est prévue.");
+    });
   }
 
   return result;
@@ -3629,9 +3718,14 @@ async function handleCreateCheckoutSession(request, response) {
     sendJson(response, 503, { message: "Paiement Stripe non configure." });
     return true;
   }
+  if (!allowAttempt(request, response, checkoutAttempts)) return true;
   try {
-    const body = await readRequestBody(request);
+    const body = await readRequestBody(request, MAX_SMALL_JSON_BODY);
     const payload = body ? JSON.parse(body) : {};
+    if (!payload || typeof payload.routeId !== "string") {
+      sendJson(response, 400, { message: "Choisissez un parcours." });
+      return true;
+    }
     const stored = await readStoredData();
     if (!stored) {
       sendJson(response, 409, { message: "Aucune donnee serveur disponible." });
@@ -3647,15 +3741,25 @@ async function handleCreateCheckoutSession(request, response) {
       sendJson(response, 400, { message: "Le prix du parcours doit etre superieur a 0." });
       return true;
     }
+    if (payload.unitAmount !== undefined && payload.unitAmount !== unitAmount) {
+      sendJson(response, 409, { code: "PRICE_CHANGED", message: "Le tarif a changé. Vérifiez le nouveau prix." });
+      return true;
+    }
     const teamCount = getTeamCount(payload.teamCount ?? payload.playerCount);
-    const origin = getRequestOrigin(request);
+    const language = ["fr", "en", "nl"].includes(payload.language) ? payload.language : "fr";
+    const origin = ON_RENDER ? new URL(PUBLIC_APP_URL).origin : getRequestOrigin(request);
+    const requestId = typeof payload.requestId === "string" ? payload.requestId : "";
+    const idempotencyKey = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId)
+      ? "escape-checkout-" + requestId
+      : "";
     const params = new URLSearchParams();
     appendStripeParam(params, "mode", "payment");
+    appendStripeParam(params, "locale", language);
     appendStripeParam(params, "client_reference_id", route.id);
     appendStripeParam(params, "customer_creation", "always");
     appendStripeParam(params, "billing_address_collection", "required");
-    appendStripeParam(params, "success_url", `${origin}/index.html?checkout=success&session_id={CHECKOUT_SESSION_ID}#player`);
-    appendStripeParam(params, "cancel_url", `${origin}/index.html?checkout=cancel#player`);
+    appendStripeParam(params, "success_url", `${origin}/index.html?lang=${language}&checkout=success&session_id={CHECKOUT_SESSION_ID}#player`);
+    appendStripeParam(params, "cancel_url", `${origin}/index.html?lang=${language}&checkout=cancel#shop`);
     appendStripeParam(params, "line_items[0][quantity]", teamCount);
     appendStripeParam(params, "line_items[0][price_data][currency]", "eur");
     appendStripeParam(params, "line_items[0][price_data][unit_amount]", unitAmount);
@@ -3665,21 +3769,30 @@ async function handleCreateCheckoutSession(request, response) {
     appendStripeParam(params, "metadata[teamCount]", teamCount);
     appendStripeParam(params, "custom_fields[0][key]", "prenom");
     appendStripeParam(params, "custom_fields[0][label][type]", "custom");
-    appendStripeParam(params, "custom_fields[0][label][custom]", "Prenom");
+    appendStripeParam(params, "custom_fields[0][label][custom]", { fr: "Prénom", en: "First name", nl: "Voornaam" }[language]);
     appendStripeParam(params, "custom_fields[0][type]", "text");
     appendStripeParam(params, "custom_fields[0][text][maximum_length]", 80);
     appendStripeParam(params, "custom_fields[0][optional]", "false");
     appendStripeParam(params, "custom_fields[1][key]", "nom");
     appendStripeParam(params, "custom_fields[1][label][type]", "custom");
-    appendStripeParam(params, "custom_fields[1][label][custom]", "Nom");
+    appendStripeParam(params, "custom_fields[1][label][custom]", { fr: "Nom", en: "Last name", nl: "Achternaam" }[language]);
     appendStripeParam(params, "custom_fields[1][type]", "text");
     appendStripeParam(params, "custom_fields[1][text][maximum_length]", 80);
     appendStripeParam(params, "custom_fields[1][optional]", "false");
-    appendStripeParam(params, "custom_text[submit][message]", "Vos codes d\'activation seront envoyes par e-mail apres paiement.");
-    const session = await stripeRequest("POST", "/v1/checkout/sessions", params);
+    appendStripeParam(params, "custom_text[submit][message]", {
+      fr: "Vos codes d’activation seront envoyés par e-mail après le paiement.",
+      en: "We’ll email your activation codes after payment.",
+      nl: "Na betaling ontvang je je activatiecodes per e-mail.",
+    }[language]);
+    const session = await stripeRequest("POST", "/v1/checkout/sessions", params, idempotencyKey);
     sendJson(response, 200, { ok: true, url: session.url, sessionId: session.id });
   } catch (error) {
-    sendJson(response, 400, { message: error.message || "Paiement indisponible." });
+    if (error instanceof SyntaxError || error instanceof RequestBodyTooLargeError) {
+      sendBodyError(response, error, "Demande de paiement invalide.");
+    } else {
+      console.warn("Création de la session Stripe indisponible.", error.stripeStatus || error.name);
+      sendJson(response, 502, { message: "Le paiement est temporairement indisponible." });
+    }
   }
   return true;
 }
@@ -3695,24 +3808,28 @@ async function handleCheckoutSession(request, response) {
     return true;
   }
 
+  if (!allowAttempt(request, response, checkoutStatusAttempts)) return true;
   try {
-    const requestUrl = new URL(request.url, getRequestOrigin(request));
+    const requestUrl = new URL(request.url, "http://localhost");
     const sessionId = compactText(requestUrl.searchParams.get("session_id"));
-    if (!sessionId) {
-      sendJson(response, 400, { message: "Session Stripe manquante." });
+    if (!/^cs_[A-Za-z0-9_]{1,240}$/.test(sessionId)) {
+      sendJson(response, 400, { message: "Lien de confirmation invalide." });
       return true;
     }
 
     const session = await stripeRequest("GET", `/v1/checkout/sessions/${encodeURIComponent(sessionId)}`);
     if (session.payment_status !== "paid") {
-      sendJson(response, 409, { message: "Paiement pas encore valide." });
+      sendJson(response, 409, { code: "PAYMENT_PENDING", message: "Le paiement est en attente de confirmation." });
       return true;
     }
 
     const result = await createOrReuseStripeCode(session);
     sendJson(response, result.status, result.payload);
   } catch (error) {
-    sendJson(response, 400, { message: error.message || "Code indisponible." });
+    const unavailable = error.stripeStatus === 404;
+    sendJson(response, unavailable ? 404 : 502, {
+      message: unavailable ? "Lien de confirmation introuvable." : "Les codes sont temporairement indisponibles.",
+    });
   }
 
   return true;
@@ -3728,23 +3845,33 @@ async function handleStripeWebhook(request, response) {
     return true;
   }
 
-  const rawBody = await readRequestBody(request);
-  if (!verifyStripeSignature(rawBody, request.headers["stripe-signature"])) {
-    sendJson(response, 401, { message: "Signature Stripe invalide." });
+  let event;
+  try {
+    const rawBody = await readRequestBody(request, 1024 * 1024);
+    if (!verifyStripeSignature(rawBody, request.headers["stripe-signature"])) {
+      sendJson(response, 401, { message: "Signature Stripe invalide." });
+      return true;
+    }
+    event = JSON.parse(rawBody);
+  } catch (error) {
+    sendBodyError(response, error, "Webhook Stripe illisible.");
     return true;
   }
 
   try {
-    const event = JSON.parse(rawBody);
-    if (event.type === "checkout.session.completed") {
+    if (["checkout.session.completed", "checkout.session.async_payment_succeeded"].includes(event?.type)) {
       const session = event.data?.object;
-      if (session?.payment_status === "paid") {
-        await createOrReuseStripeCode(session);
+      if (session?.id && session.payment_status === "paid") {
+        const result = await createOrReuseStripeCode(session);
+        if (result.status !== 200) {
+          sendJson(response, 503, { message: "La création des codes sera réessayée par Stripe." });
+          return true;
+        }
       }
     }
     sendJson(response, 200, { received: true });
-  } catch (error) {
-    sendJson(response, 400, { message: error.message || "Webhook Stripe illisible." });
+  } catch {
+    sendJson(response, 503, { message: "La création des codes sera réessayée par Stripe." });
   }
 
   return true;
@@ -3874,12 +4001,10 @@ async function handlePlayerTeamSyncV187(request, response) {
     sendJson(response, 405, { message: "Methode non autorisee." });
     return true;
   }
+  const attempt = allowAttempt(request, response, playerAccessAttempts);
+  if (!attempt) return true;
   try {
-    const body = await readRequestBody(request);
-    if (Buffer.byteLength(body, "utf8") > PLAYER_TEAM_SYNC_MAX_BODY_V187) {
-      sendJson(response, 413, { message: "Synchronisation joueur trop volumineuse." });
-      return true;
-    }
+    const body = await readRequestBody(request, PLAYER_TEAM_SYNC_MAX_BODY_V187);
     const payload = body ? JSON.parse(body) : {};
     const incoming = payload?.team;
     if (!incoming || typeof incoming !== "object") {
@@ -3895,6 +4020,7 @@ async function handlePlayerTeamSyncV187(request, response) {
         return { status: 403, payload: { message: "Code joueur invalide." } };
       }
       const route = stored.routes.find((item) => item?.id === code.routeId);
+      attempt.release();
       if (!route) return { status: 409, payload: { message: "Parcours indisponible." } };
       const requestedId = safePlayerTextV187(incoming.id, 120);
       let team = stored.teams.find((item) => item?.id === code.teamId)
@@ -3917,7 +4043,7 @@ async function handlePlayerTeamSyncV187(request, response) {
     });
     sendJson(response, result.status, result.payload);
   } catch (error) {
-    sendJson(response, 400, { message: error.message || "Synchronisation joueur impossible." });
+    sendBodyError(response, error, "Synchronisation joueur impossible.");
   }
   return true;
 }
@@ -4002,30 +4128,9 @@ async function handleAdminTeamCleanupV196(request, response) {
 
 /* final-system-v189 */
 const PUBLIC_CATALOG_CACHE_MS_V189 = 60 * 1000;
-const PLAYER_ACTIVATION_WINDOW_MS_V189 = 5 * 60 * 1000;
-const PLAYER_ACTIVATION_LIMIT_V189 = 20;
 const playerMediaCacheV189 = new Map();
-const playerActivationAttemptsV189 = new Map();
 let publicCatalogCacheV189 = null;
 let publicCatalogCacheAtV189 = 0;
-
-function requestIpV189(request) {
-  return String(request.headers["x-forwarded-for"] || request.socket?.remoteAddress || "unknown")
-    .split(",")[0]
-    .trim();
-}
-
-function activationAllowedV189(request) {
-  const key = requestIpV189(request);
-  const now = Date.now();
-  const previous = playerActivationAttemptsV189.get(key);
-  const bucket = !previous || previous.resetAt <= now
-    ? { count: 0, resetAt: now + PLAYER_ACTIVATION_WINDOW_MS_V189 }
-    : previous;
-  bucket.count += 1;
-  playerActivationAttemptsV189.set(key, bucket);
-  return bucket.count <= PLAYER_ACTIVATION_LIMIT_V189;
-}
 
 async function handleAdminLiveV189(request, response) {
   if (request.method !== "GET") {
@@ -4058,7 +4163,7 @@ async function handleAdminLiveV189(request, response) {
     ),
   };
   sendOptimizedJson(request, response, 200, livePayload, {
-    "Cache-Control": "private, no-cache",
+    "Cache-Control": "no-store",
   });
   return true;
 }
@@ -4095,13 +4200,9 @@ function publicRouteV189(route) {
 
 function publicCatalogV189(stored) {
   const now = Date.now();
-  if (publicCatalogCacheV189 && now - publicCatalogCacheAtV189 < PUBLIC_CATALOG_CACHE_MS_V189) {
-    return publicCatalogCacheV189;
-  }
   publicCatalogCacheV189 = {
     activeRouteId: stored.activeRouteId,
     routes: stored.routes.filter((route) => route.shopVisible !== false).map(publicRouteV189),
-    updatedAt: now,
   };
   publicCatalogCacheAtV189 = now;
   return publicCatalogCacheV189;
@@ -4109,7 +4210,7 @@ function publicCatalogV189(stored) {
 
 function decodeDataUrlV189(value) {
   const match = String(value || "").match(/^data:([^;,]+)(;base64)?,([\s\S]+)$/);
-  if (!match) return null;
+  if (!match || !/^image\/(?:jpeg|png|gif|webp|avif|bmp|svg\+xml)$/i.test(match[1])) return null;
   try {
     const buffer = match[2]
       ? Buffer.from(match[3], "base64")
@@ -4168,13 +4269,16 @@ async function handlePublicCatalogV189(request, response) {
     sendJson(response, 405, { message: "Methode non autorisee." });
     return true;
   }
-  const stored = await readStoredData();
-  if (!stored) {
-    sendJson(response, 404, { message: "Catalogue indisponible." });
-    return true;
+  if (!publicCatalogCacheV189 || Date.now() - publicCatalogCacheAtV189 >= PUBLIC_CATALOG_CACHE_MS_V189) {
+    const stored = await readStoredData();
+    if (!stored) {
+      sendJson(response, 404, { message: "Catalogue indisponible." });
+      return true;
+    }
+    publicCatalogV189(stored);
   }
-  sendOptimizedJson(request, response, 200, publicCatalogV189(stored), {
-    "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
+  sendOptimizedJson(request, response, 200, publicCatalogCacheV189, {
+    "Cache-Control": "public, max-age=60",
   });
   return true;
 }
@@ -4184,13 +4288,10 @@ async function handlePlayerActivateV189(request, response) {
     sendJson(response, 405, { message: "Methode non autorisee." });
     return true;
   }
-  if (!activationAllowedV189(request)) {
-    sendJson(response, 429, { message: "Trop de tentatives. Reessayez dans quelques minutes." });
-    return true;
-  }
+  const attempt = allowAttempt(request, response, playerAccessAttempts);
+  if (!attempt) return true;
   try {
-    const body = await readRequestBody(request);
-    if (Buffer.byteLength(body, "utf8") > 4096) throw new Error("Requete trop volumineuse.");
+    const body = await readRequestBody(request, MAX_SMALL_JSON_BODY);
     const payload = body ? JSON.parse(body) : {};
     const codeValue = String(payload.code || "").trim().toUpperCase().slice(0, 120);
     const result = await withDataMutation(async () => {
@@ -4198,6 +4299,7 @@ async function handlePlayerActivateV189(request, response) {
       if (!stored) return { status: 404, payload: { message: "Donnees serveur absentes." } };
       let { code, team, route } = findCodeAndTeamV189(stored, codeValue);
       if (!code || !route) return { status: 404, payload: { message: "Code introuvable." } };
+      attempt.release();
       if (!team) {
         const id = "team-" + Date.now() + "-" + randomInt(100000, 999999);
         team = {
@@ -4228,7 +4330,7 @@ async function handlePlayerActivateV189(request, response) {
     });
     sendOptimizedJson(request, response, result.status, result.payload);
   } catch (error) {
-    sendJson(response, 400, { message: error.message || "Activation impossible." });
+    sendBodyError(response, error, "Activation impossible.");
   }
   return true;
 }
@@ -4238,9 +4340,10 @@ async function handlePlayerSessionV189(request, response) {
     sendJson(response, 405, { message: "Methode non autorisee." });
     return true;
   }
+  const attempt = allowAttempt(request, response, playerAccessAttempts);
+  if (!attempt) return true;
   try {
-    const body = await readRequestBody(request);
-    if (Buffer.byteLength(body, "utf8") > 4096) throw new Error("Requete trop volumineuse.");
+    const body = await readRequestBody(request, MAX_SMALL_JSON_BODY);
     const payload = body ? JSON.parse(body) : {};
     const codeValue = String(payload.code || "").trim().toUpperCase().slice(0, 120);
     const teamId = String(payload.teamId || "").trim().slice(0, 120);
@@ -4254,9 +4357,10 @@ async function handlePlayerSessionV189(request, response) {
       sendJson(response, 403, { message: "Session joueur invalide." });
       return true;
     }
+    attempt.release();
     sendOptimizedJson(request, response, 200, { ok: true, team, route: externalizeRouteV189(route) });
   } catch (error) {
-    sendJson(response, 400, { message: error.message || "Session joueur impossible." });
+    sendBodyError(response, error, "Session joueur impossible.");
   }
   return true;
 }
@@ -4279,8 +4383,8 @@ function handlePlayerMediaV189(request, response, pathname) {
   response.writeHead(200, {
     "Content-Type": media.mime,
     "Content-Length": media.buffer.length,
-    "Cache-Control": "public, max-age=31536000, immutable",
-    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "private, max-age=31536000, immutable",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
   });
   response.end(media.buffer);
   return true;
@@ -4288,6 +4392,13 @@ function handlePlayerMediaV189(request, response, pathname) {
 
 
 async function handleApi(request, response, pathname) {
+  const isAdminEndpoint = pathname.startsWith("/api/admin/") || pathname === "/api/data";
+  if ((isAdminEndpoint || pathname === "/api/shop/checkout")
+    && request.method !== "GET" && request.method !== "HEAD" && !isSameOriginRequest(request)) {
+    sendJson(response, 403, { message: "Origine de la requête non autorisée." });
+    return true;
+  }
+
   if (pathname === "/api/health") {
     sendJson(response, 200, { ok: true });
     return true;
@@ -4325,18 +4436,25 @@ async function handleApi(request, response, pathname) {
       sendJson(response, 405, { message: "Methode non autorisee." });
       return true;
     }
+    if (!ADMIN_PASSWORD.trim()) {
+      sendJson(response, 503, { message: "La connexion gestion doit être configurée sur le serveur." });
+      return true;
+    }
+    const attempt = allowAttempt(request, response, adminLoginAttempts);
+    if (!attempt) return true;
     try {
-      const body = await readRequestBody(request);
+      const body = await readRequestBody(request, MAX_SMALL_JSON_BODY);
       const payload = body ? JSON.parse(body) : {};
-      if (!safeCompare(payload.password, ADMIN_PASSWORD)) {
+      if (typeof payload?.password !== "string" || !safeCompare(payload.password, ADMIN_PASSWORD)) {
         sendJson(response, 401, { message: "Mot de passe incorrect." });
         return true;
       }
+      attempt.release();
       sendJson(response, 200, { ok: true }, {
-        "Set-Cookie": makeAdminCookie(request, ADMIN_SESSION_TOKEN, ADMIN_SESSION_MAX_AGE),
+        "Set-Cookie": makeAdminCookie(request, createAdminSession(request), ADMIN_SESSION_MAX_AGE),
       });
-    } catch {
-      sendJson(response, 400, { message: "Connexion impossible." });
+    } catch (error) {
+      sendBodyError(response, error, "Connexion impossible.");
     }
     return true;
   }
@@ -4346,6 +4464,7 @@ async function handleApi(request, response, pathname) {
       sendJson(response, 405, { message: "Methode non autorisee." });
       return true;
     }
+    adminSessions.delete(adminSessionToken(request));
     sendJson(response, 200, { ok: true }, {
       "Set-Cookie": makeAdminCookie(request, "", 0),
     });
@@ -4759,9 +4878,7 @@ async function handleApi(request, response, pathname) {
       sendJson(response, 404, { message: "Aucune donnee serveur pour le moment." });
       return true;
     }
-    sendOptimizedJson(request, response, 200, stored, {
-      "Cache-Control": "private, no-cache",
-    });
+    sendOptimizedJson(request, response, 200, stored);
     return true;
   }
 
@@ -4797,6 +4914,7 @@ async function handleApi(request, response, pathname) {
           await createAdminPreSaveBackupV167(stored, nextPayload);
         }
         await writeStoredData(nextPayload);
+        publicCatalogCacheV189 = null;
         return { status: 200, payload: { ok: true, savedAt: Date.now() } };
       });
       if (saveResult.status !== 200) {
@@ -4814,37 +4932,51 @@ async function handleApi(request, response, pathname) {
   return true;
 }
 
+const STATIC_ROOT_FILES = new Set([
+  "app.js", "image-fallback.js", "image-bank.js", "suivi.js", "styles.css", "seo-pages.css",
+  "service-worker.js", "manifest.webmanifest",
+]);
+const STATIC_IMAGE_TYPES = new Set([".jpg", ".jpeg", ".png", ".svg", ".webp", ".ico", ".gif", ".avif"]);
+
 function resolveStaticPath(pathname) {
   const decoded = decodeURIComponent(pathname);
-  const cleanPath = decoded === "/" ? "/index.html" : decoded;
-  const normalized = cleanPath.replace(/\\/g, "/");
-  const blockedPrefixes = ["/.git", "/.tmp", "/data", "/backups", "/communication", "/scripts"];
-  if (blockedPrefixes.some((prefix) => normalized === prefix || normalized.startsWith(prefix + "/"))) return null;
-  const extension = path.extname(normalized).toLowerCase();
-  const allowed = new Set([".html", ".css", ".js", ".svg", ".jpg", ".jpeg", ".png", ".webp", ".ico", ".webmanifest", ".xml", ".txt"]);
-  if (extension && !allowed.has(extension)) return null;
-  const resolved = path.resolve(ROOT_DIR, "." + normalized);
-  if (resolved !== ROOT_DIR && !resolved.startsWith(ROOT_DIR + path.sep)) return null;
-  return resolved;
+  if (!decoded.startsWith("/") || /[\\\0:]/.test(decoded)) return null;
+  const relativePath = decoded === "/" ? "index.html"
+    : decoded === "/blog/" || decoded === "/blog" ? "blog/index.html"
+      : decoded.slice(1);
+  const segments = relativePath.split("/");
+  if (segments.some((segment) => !segment || segment.startsWith(".") || /[. ]$/.test(segment))) return null;
+  const extension = path.extname(relativePath).toLowerCase();
+  const [directory] = segments;
+  if (segments.length === 1 && (extension === ".html" || STATIC_ROOT_FILES.has(relativePath))) {
+    return path.join(ROOT_DIR, relativePath);
+  }
+  if (directory === "assets" && STATIC_IMAGE_TYPES.has(extension)) return path.join(ROOT_DIR, relativePath);
+  if (directory === "blog" && segments.length === 2 && extension === ".html") return path.join(ROOT_DIR, relativePath);
+  return null;
 }
 
-async function serveStaticFile(request, response, pathname) {
-  const filePath = resolveStaticPath(pathname);
+async function serveStaticFile(request, response, requestUrl) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    sendText(response, 405, "Méthode non autorisée.", "text/plain; charset=utf-8", { Allow: "GET, HEAD" });
+    return;
+  }
+  const filePath = resolveStaticPath(requestUrl.pathname);
   if (!filePath) {
     response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" });
     response.end("Not found");
     return;
   }
   try {
-    const fileStat = await stat(filePath);
-    const finalPath = fileStat.isDirectory() ? path.join(filePath, "index.html") : filePath;
-    const finalStat = fileStat.isDirectory() ? await stat(finalPath) : fileStat;
-    const extension = path.extname(finalPath).toLowerCase();
-    const immutable = [".css", ".js", ".svg", ".jpg", ".jpeg", ".png", ".webp", ".ico"].includes(extension)
-      && path.basename(finalPath) !== "service-worker.js";
-    const cacheControl = immutable ? "public, max-age=31536000, immutable" : "no-cache";
+    const finalStat = await stat(filePath);
+    if (!finalStat.isFile()) throw new Error("Fichier indisponible.");
+    const extension = path.extname(filePath).toLowerCase();
+    const isAsset = [".css", ".js"].includes(extension) || STATIC_IMAGE_TYPES.has(extension);
+    const immutable = isAsset && path.basename(filePath) !== "service-worker.js" && requestUrl.searchParams.has("v");
+    const isCheckoutReturn = extension === ".html" && requestUrl.searchParams.has("checkout");
+    const cacheControl = isCheckoutReturn ? "no-store" : immutable ? "public, max-age=31536000, immutable" : "no-cache";
     const etag = `W/"${finalStat.size.toString(16)}-${Math.round(finalStat.mtimeMs).toString(16)}"`;
-    if (request.headers["if-none-match"] === etag) {
+    if (!isCheckoutReturn && request.headers["if-none-match"] === etag) {
       response.writeHead(304, {
         "Cache-Control": cacheControl,
         ETag: etag,
@@ -4854,7 +4986,18 @@ async function serveStaticFile(request, response, pathname) {
       return;
     }
 
-    const content = await readFile(finalPath);
+    if (request.method === "HEAD") {
+      response.writeHead(200, {
+        "Content-Type": MIME_TYPES[extension] || "application/octet-stream",
+        "Content-Length": finalStat.size,
+        "Cache-Control": cacheControl,
+        ETag: etag,
+        Vary: "Accept-Encoding",
+      });
+      response.end();
+      return;
+    }
+    const content = await readFile(filePath);
     const compressible = [".css", ".html", ".js", ".json", ".svg", ".webmanifest", ".xml", ".txt"].includes(extension);
     const encoded = compressible ? encodeResponseBody(request, content) : { body: content, encoding: "identity" };
     const headers = {
@@ -4863,9 +5006,6 @@ async function serveStaticFile(request, response, pathname) {
       "Cache-Control": cacheControl,
       ETag: etag,
       Vary: "Accept-Encoding",
-      "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "strict-origin-when-cross-origin",
-      "Permissions-Policy": "camera=(), microphone=(), geolocation=(self), accelerometer=(self), gyroscope=(self)",
     };
     if (encoded.encoding !== "identity") headers["Content-Encoding"] = encoded.encoding;
     response.writeHead(200, headers);
@@ -4884,19 +5024,31 @@ function getLanUrls(port) {
 }
 
 export function startServer(options = {}) {
-  const port = Number(options.port) || 4173;
+  const port = Number(options.port ?? 4173);
   const host = options.host || "127.0.0.1";
 
   const server = createServer(async (request, response) => {
+    response.setHeader("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("X-Frame-Options", "DENY");
+    response.setHeader("Referrer-Policy", "strict-origin");
+    response.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(self), accelerometer=(self), gyroscope=(self)");
+    if (isSecureRequest(request)) response.setHeader("Strict-Transport-Security", "max-age=31536000");
+
     try {
-      const requestUrl = new URL(request.url || "/", `http://${request.headers.host || `${host}:${port}`}`);
+      const requestUrl = new URL(request.url || "/", "http://localhost");
       const seoHandled = await handleSeoRequest(request, response, requestUrl.pathname);
       if (seoHandled) return;
       const handled = await handleApi(request, response, requestUrl.pathname);
       if (handled) return;
-      await serveStaticFile(request, response, requestUrl.pathname);
+      await serveStaticFile(request, response, requestUrl);
     } catch (error) {
-      sendJson(response, 500, { message: error.message || "Erreur serveur." });
+      if (error instanceof URIError) {
+        sendJson(response, 400, { message: "Adresse de la page invalide." });
+      } else {
+        console.error("Erreur lors du traitement de la requête.", error);
+        sendJson(response, 500, { message: "Erreur serveur." });
+      }
     }
   });
 
@@ -4904,8 +5056,9 @@ export function startServer(options = {}) {
     server.once("error", reject);
     server.listen(port, host, () => {
       server.off("error", reject);
-      const url = host === "0.0.0.0" ? `http://127.0.0.1:${port}/index.html` : `http://${host}:${port}/index.html`;
-      const lanUrls = host === "0.0.0.0" ? getLanUrls(port) : [];
+      const listeningPort = server.address().port;
+      const url = host === "0.0.0.0" ? `http://127.0.0.1:${listeningPort}/index.html` : `http://${host}:${listeningPort}/index.html`;
+      const lanUrls = host === "0.0.0.0" ? getLanUrls(listeningPort) : [];
       console.log(`Escape Erezée prêt : ${url}`);
       lanUrls.forEach((lanUrl) => console.log(`Téléphone : ${lanUrl}`));
       if (!BACKGROUND_JOBS_DISABLED) {
@@ -4914,7 +5067,7 @@ export function startServer(options = {}) {
         startAdminOpsMonitorV138();
         startConfirmationEmailMonitorV201();
       }
-      resolve({ server, url, lanUrls, port, host });
+      resolve({ server, url, lanUrls, port: listeningPort, host });
     });
   });
 }

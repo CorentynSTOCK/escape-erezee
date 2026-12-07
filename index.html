@@ -34,7 +34,8 @@
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" href="assets/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="assets/icon.svg" />
-    <link rel="stylesheet" href="styles.css?v=201" />
+    <link rel="stylesheet" href="styles.css?v=202" />
+    <script src="image-fallback.js?v=202" defer></script>
 
     <script id="local-seo-structured-data-v143" type="application/ld+json">
       {
@@ -78,6 +79,7 @@
     </script>
   </head>
   <body>
+    <a class="skip-link" href="#main-content" id="skip-to-content" data-static-i18n-v130><span data-lang-static="fr">Aller au contenu</span><span data-lang-static="en">Skip to content</span><span data-lang-static="nl">Naar de inhoud</span></a>
     <div class="app-shell">
       <aside class="side-nav" aria-label="Navigation principale">
         <a class="brand" href="#home" aria-label="Stock et Sevrin Escape Games">
@@ -110,10 +112,10 @@
         </nav>
 </aside>
 
-      <main>
+      <main id="main-content" tabindex="-1">
         <section class="view home-view" id="home-view" aria-labelledby="home-title">
           <section class="home-hero" aria-label="Présentation de Stock et Sevrin Escape Games">
-            <img height="800" width="1200" class="home-hero-bg" src="/assets/experience/groupe-village-1200.jpg?v=181" alt="Groupe en aventure avec un smartphone dans un village ardennais" decoding="async" loading="eager" fetchpriority="high" />
+            <img height="800" width="1200" class="home-hero-bg" src="/assets/experience/groupe-village-1200.jpg?v=181" alt="Groupe en aventure avec un smartphone dans un village ardennais" decoding="async" loading="lazy" fetchpriority="high" />
             <div class="home-hero-overlay" aria-hidden="true"></div>
             <div class="home-hero-content">
               <img class="home-hero-logo" src="assets/logo-stock-sevrin-v90.jpg?v=157" alt="Stock &amp; Sevrin Escape Games" decoding="async" loading="lazy" />
@@ -165,14 +167,10 @@
               <li>Le code reçu après l’achat du parcours.</li>
             </ul>
           </section>
-<section class="home-seo-reviews" aria-labelledby="home-seo-reviews-title">
+<section class="home-seo-reviews" aria-labelledby="home-seo-reviews-title" hidden>
     <p class="eyebrow">Avis clients</p>
     <h2 id="home-seo-reviews-title">Ils ont testé l'aventure</h2>
-    <div class="review-grid">
-      <figure><div><span aria-label="5 étoiles">★★★★★</span></div><blockquote>Super activité en famille, les enfants ont adoré !</blockquote><figcaption>- Sophie</figcaption></figure>
-      <figure><div><span aria-label="5 étoiles">★★★★★</span></div><blockquote>Une belle découverte de la région tout en s'amusant.</blockquote><figcaption>- Julien</figcaption></figure>
-      <figure><div><span aria-label="5 étoiles">★★★★★</span></div><blockquote>Le parcours motive tout le monde à observer les détails.</blockquote><figcaption>- Nathalie</figcaption></figure>
-    </div>
+    <div class="review-grid" id="home-review-list"></div>
   </section>
           <section class="home-seo-faq" aria-labelledby="home-seo-faq-title">
     <p class="eyebrow">FAQ</p>
@@ -220,9 +218,13 @@
               </div>
             </div>
             <div class="shop-list" id="shop-list"></div>
+            <div class="shop-status">
+              <p class="shop-empty" id="shop-empty" role="status"></p>
+              <button class="secondary-button" id="shop-retry" type="button" hidden>Réessayer</button>
+            </div>
               <section class="hunting-warning shop-hunting-warning" data-hunting-warning-v96 aria-label="Prudence pendant les périodes de chasse">
-                <strong>Prudence pendant les périodes de chasse</strong>
-                <p>Avant de partir, vérifiez les informations locales, respectez les panneaux sur place et les chemins fermés. Si une battue ou une zone interdite est signalée, reportez le parcours.</p>
+                <strong data-static-i18n-v130><span data-lang-static="fr">Prudence pendant les périodes de chasse</span><span data-lang-static="en">Take care during hunting periods</span><span data-lang-static="nl">Wees voorzichtig tijdens de jachtperiodes</span></strong>
+                <p data-static-i18n-v130><span data-lang-static="fr">Vérifiez les informations locales et respectez les panneaux et les fermetures de chemins. Si une battue ou une zone interdite est signalée, reportez votre parcours.</span><span data-lang-static="en">Check local notices and respect signs and path closures. Postpone your adventure if a hunt or restricted area is signposted.</span><span data-lang-static="nl">Controleer de lokale meldingen en respecteer borden en afgesloten paden. Stel je avontuur uit als een drijfjacht of verboden zone staat aangegeven.</span></p>
               </section>
               <section class="shop-reassurance" data-shop-reassurance-v130 aria-labelledby="shop-reassurance-title">
                 <div class="shop-reassurance-head">
@@ -249,7 +251,6 @@
                 </div>
               </section>
 
-            <p class="shop-empty" id="shop-empty" role="status"></p>
           </section>
         </section>
 
@@ -263,6 +264,16 @@
               Changer de code
             </button>
           </header>
+
+          <section class="checkout-result" id="checkout-result" aria-labelledby="checkout-result-title" hidden>
+            <h2 id="checkout-result-title">Votre réservation</h2>
+            <p id="checkout-result-status" role="status"></p>
+            <ul id="checkout-result-codes" class="checkout-codes"></ul>
+            <div class="checkout-actions">
+              <button class="primary-button" id="checkout-retry" type="button" hidden>Réessayer</button>
+              <button class="ghost-button" id="checkout-dismiss" type="button">Fermer</button>
+            </div>
+          </section>
 
           <div class="player-layout">
             <section class="login-panel" id="login-panel" aria-label="Connexion joueur">
@@ -280,6 +291,9 @@
                     id="activation-code"
                     name="activation-code"
                     autocomplete="one-time-code"
+                    autocapitalize="characters"
+                    spellcheck="false"
+                    aria-describedby="activation-message"
                     inputmode="text"
                     placeholder="742-ERE-931"
                     required
@@ -926,22 +940,6 @@
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-    <script src="app.js?v=201"></script>
-    <script id="image-health-v157">
-(function () {
-  var fallback = "/assets/home-hero-vicinal-v90-small.jpg?v=157";
-  function applyFallback(img) {
-    if (!img || img.dataset.imageHealthFallback === "1") return;
-    var src = img.currentSrc || img.getAttribute("src") || "";
-    if (!src || src.indexOf("data:") === 0 || src.indexOf("tile.openstreetmap.org") !== -1) return;
-    img.dataset.imageHealthFallback = "1";
-    img.classList.add("image-fallback-applied");
-    img.src = fallback;
-  }
-  document.addEventListener("error", function (event) {
-    if (event.target && event.target.tagName === "IMG") applyFallback(event.target);
-  }, true);
-})();
-</script>
+    <script src="app.js?v=202"></script>
   </body>
 </html>

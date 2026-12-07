@@ -39,8 +39,15 @@ const els = {
   activationForm: $("#activation-form"),
   activationCode: $("#activation-code"),
   activationMessage: $("#activation-message"),
+  checkoutResult: $("#checkout-result"),
+  checkoutTitle: $("#checkout-result-title"),
+  checkoutStatus: $("#checkout-result-status"),
+  checkoutCodes: $("#checkout-result-codes"),
+  checkoutRetry: $("#checkout-retry"),
+  checkoutDismiss: $("#checkout-dismiss"),
   shopList: $("#shop-list"),
   shopEmpty: $("#shop-empty"),
+  shopRetry: $("#shop-retry"),
   resetSessionButton: $("#reset-session-button"),
   teamName: $("#team-name"),
   editTeamButton: $("#edit-team-button"),
@@ -284,9 +291,13 @@ let playerPositionRefreshInFlight = false;
 let briefingGeolocationWatchId = null;
 let serverSyncNoticeShown = false;
 let serverReconnectTimer = null;
+let serverReconnectDelay = 5000;
 let serverWasTemporarilyUnavailable = false;
 let initialShopServerSyncPending = canUseBackend();
 let initialShopServerSyncFailed = false;
+let checkoutLaunch = null;
+let checkoutReturn = null;
+let checkoutReturnInFlight = false;
 let initialAdminServerSyncPending = canUseBackend();
 let initialAdminServerSyncFailed = false;
 let adminAuthenticated = !canUseBackend();
@@ -651,6 +662,7 @@ async function fetchPlayerSessionV189(team) {
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     credentials: "same-origin",
     cache: "no-store",
+    signal: AbortSignal.timeout?.(8000),
     body: JSON.stringify({ teamId: team.id, code: team.code }),
   });
   const payload = await response.json().catch(() => ({}));
@@ -659,6 +671,7 @@ async function fetchPlayerSessionV189(team) {
 }
 
 function persistSafeClientStateV189() {
+  if (adminFullDataLoadedV191) return;
   try {
     writeStoredData({
       activeRouteId: data.activeRouteId,
@@ -671,12 +684,14 @@ function persistSafeClientStateV189() {
   }
 }
 
-async function syncDataFromServer() {
+async function syncDataFromServer({ refreshCatalog = false } = {}) {
   if (!canUseBackend()) return;
 
+  const adminView = isAdminRouteActive();
   try {
-    if (isAdminRouteActive()) {
+    if (adminView) {
       const response = await fetchDataFromServerWithRetry();
+      if (!isAdminRouteActive()) return;
       if (response.status === 401 || response.status === 403) {
         adminAuthenticated = false;
         adminFullDataLoadedV191 = false;
@@ -691,6 +706,7 @@ async function syncDataFromServer() {
       data = serverData;
       adminFullDataLoadedV191 = true;
       serverSyncEnabled = true;
+      serverReconnectDelay = 5000;
       initialAdminServerSyncPending = false;
       initialAdminServerSyncFailed = false;
       render();
@@ -699,15 +715,18 @@ async function syncDataFromServer() {
 
     const response = await fetch(PUBLIC_CATALOG_URL_V189, {
       headers: { Accept: "application/json" },
-      cache: "default",
+      cache: refreshCatalog ? "reload" : "default",
       credentials: "same-origin",
+      signal: AbortSignal.timeout?.(8000),
     });
     if (!response.ok) throw new Error("Le catalogue public n'a pas repondu correctement.");
     const catalog = await response.json();
     if (!catalog || !Array.isArray(catalog.routes)) throw new Error("Le catalogue public est invalide.");
+    if (isAdminRouteActive()) return;
 
     const currentTeamId = localStorage.getItem(SESSION_KEY);
     const localTeam = currentTeamId ? data.teams.find((team) => team.id === currentTeamId) || null : null;
+    const localRoute = localTeam ? getRoute(localTeam.routeId) : null;
     data = {
       activeRouteId: catalog.activeRouteId || catalog.routes[0]?.id || null,
       routes: catalog.routes,
@@ -716,17 +735,18 @@ async function syncDataFromServer() {
     };
     adminFullDataLoadedV191 = false;
 
-    if (localTeam) {
-      try {
-        const session = await fetchPlayerSessionV189(localTeam);
-        if (session?.route) replaceRouteV189(session.route);
-        if (session?.team) replaceTeamV189(session.team);
-      } catch (error) {
-        console.warn("Reprise de session differee.", error);
-      }
+    if (localRoute && !routeLooksLikePublicCatalogV191(localRoute)) {
+      const listing = catalog.routes.find((route) => route.id === localRoute.id);
+      replaceRouteV189({
+        ...localRoute,
+        shopVisible: Boolean(listing),
+        pricePerTeam: listing?.pricePerTeam ?? localRoute.pricePerTeam,
+        pricePerPerson: listing?.pricePerPerson ?? localRoute.pricePerPerson,
+      });
     }
 
     serverSyncEnabled = true;
+    serverReconnectDelay = 5000;
     serverWasTemporarilyUnavailable = false;
     initialShopServerSyncPending = false;
     initialShopServerSyncFailed = false;
@@ -735,16 +755,48 @@ async function syncDataFromServer() {
     persistSafeClientStateV189();
     render();
   } catch (error) {
-    serverSyncEnabled = false;
-    serverWasTemporarilyUnavailable = true;
-    if (isAdminRouteActive()) adminFullDataLoadedV191 = false;
-    initialShopServerSyncFailed = true;
-    initialAdminServerSyncFailed = true;
-    renderShop();
-    renderAdmin();
-    console.warn(error);
-    showServerSyncNotice("Connexion serveur temporairement indisponible. Nouvel essai automatique en cours.");
-    queueServerReconnect();
+    if (adminView === isAdminRouteActive()) {
+      serverSyncEnabled = false;
+      serverWasTemporarilyUnavailable = true;
+      if (adminView) {
+        adminFullDataLoadedV191 = false;
+        initialAdminServerSyncFailed = true;
+        renderAdmin();
+      } else {
+        initialShopServerSyncFailed = true;
+        renderShop();
+      }
+      console.warn(error);
+      showServerSyncNotice("Connexion serveur temporairement indisponible. Nouvel essai automatique en cours.");
+      queueServerReconnect();
+    }
+  }
+
+  if (!adminView && location.hash === "#player" && !refreshCatalog) {
+    await restorePlayerSessionFromServer();
+  }
+}
+
+async function restorePlayerSessionFromServer() {
+  const team = getCurrentTeam();
+  if (!canUseBackend() || !team) return;
+  try {
+    const session = await fetchPlayerSessionV189(team);
+    if (location.hash !== "#player" || localStorage.getItem(SESSION_KEY) !== team.id) return;
+    if (session?.route) replaceRouteV189(session.route);
+    if (session?.team) {
+      const current = getCurrentTeam();
+      if (Number(session.team.updatedAt || 0) >= Number(current?.updatedAt || 0)) {
+        mergeSyncedPlayerTeamV187(session.team);
+      } else {
+        serverSyncEnabled = true;
+        scheduleServerSave(true);
+      }
+    }
+    persistSafeClientStateV189();
+    renderPlayer();
+  } catch (error) {
+    console.warn("Reprise de session différée.", error);
   }
 }
 
@@ -759,7 +811,8 @@ function queueServerReconnect() {
   serverReconnectTimer = window.setTimeout(() => {
     serverReconnectTimer = null;
     syncDataFromServer();
-  }, 5000);
+  }, serverReconnectDelay);
+  serverReconnectDelay = Math.min(60000, serverReconnectDelay * 2);
 }
 
 
@@ -1100,7 +1153,10 @@ function setHashView() {
     element.classList.toggle("is-active", name === view);
   });
   els.navLinks.forEach((link) => {
-    link.classList.toggle("is-active", link.dataset.route === view);
+    const active = link.dataset.route === view;
+    link.classList.toggle("is-active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
   });
   if (view === "admin" && !adminSessionChecked) {
     checkAdminSession().then(() => {
@@ -1849,32 +1905,83 @@ function render() {
   renderAdmin();
 }
 
+const commerceCopy = {
+  catalogLoading: ["Chargement des parcours…", "Loading adventures…", "Avonturen laden…"],
+  catalogOffline: ["La boutique est temporairement indisponible.", "The shop is temporarily unavailable.", "De winkel is tijdelijk niet beschikbaar."],
+  catalogEmpty: ["Aucun parcours n’est ouvert à la vente pour le moment.", "No adventures are on sale at the moment.", "Er zijn momenteel geen avonturen te koop."],
+  retry: ["Réessayer", "Try again", "Opnieuw proberen"],
+  unit: ["par équipe", "per team", "per team"],
+  teams: ["Nombre d’équipes", "Number of teams", "Aantal teams"],
+  teamSize: ["6 joueurs maximum conseillés par équipe.", "We recommend up to 6 players per team.", "We raden maximaal 6 spelers per team aan."],
+  total: ["Total", "Total", "Totaal"],
+  preparation: ["À préparer avant le départ", "Before you set out", "Voor je vertrekt"],
+  phone: ["Téléphone chargé et données mobiles", "Charged phone and mobile data", "Opgeladen telefoon en mobiele data"],
+  shoes: ["Chaussures adaptées aux chemins", "Shoes suitable for outdoor paths", "Schoenen geschikt voor wandelpaden"],
+  conditions: ["Météo et périodes de chasse vérifiées", "Check the weather and local hunting dates", "Controleer het weer en de lokale jachtdagen"],
+  meetingPoint: ["Rendez-vous au point de départ indiqué dans le briefing", "Meet at the starting point shown in the briefing", "Ga naar het startpunt in de briefing"],
+  ready: ["J’ai vérifié les informations pratiques", "I’ve checked the practical information", "Ik heb de praktische informatie nagelezen"],
+  confirmReadiness: ["Confirmez les informations pratiques avant de réserver.", "Confirm the practical information before booking.", "Bevestig de praktische informatie voordat je boekt."],
+  book: ["Réserver ce parcours", "Book this adventure", "Boek dit avontuur"],
+  soldOut: ["Ce parcours est indisponible à la réservation.", "This adventure is unavailable to book.", "Dit avontuur kan momenteel niet worden geboekt."],
+  priceChanged: ["Le tarif a changé. Vérifiez le nouveau total avant de réserver.", "The price has changed. Check the new total before booking.", "De prijs is gewijzigd. Controleer het nieuwe totaal voordat je boekt."],
+  checkoutPreparing: ["Ouverture du paiement sécurisé…", "Opening secure checkout…", "Veilige betaalpagina openen…"],
+  checkoutUnavailable: ["Le paiement est temporairement indisponible. Réessayez dans un instant.", "Checkout is temporarily unavailable. Try again shortly.", "Betalen is tijdelijk niet mogelijk. Probeer het zo opnieuw."],
+  checkoutCancelled: ["Paiement annulé. Vous pouvez reprendre la réservation.", "Payment cancelled. You can resume booking.", "Betaling geannuleerd. Je kunt verder met boeken."],
+  reservation: ["Votre réservation", "Your booking", "Je boeking"],
+  verifying: ["Vérification du paiement…", "Checking your payment…", "Je betaling controleren…"],
+  paymentPending: ["Le paiement est en attente de confirmation. Réessayez dans un instant.", "Your payment is awaiting confirmation. Try again shortly.", "Je betaling wacht op bevestiging. Probeer het zo opnieuw."],
+  codesUnavailable: ["Vos codes sont temporairement indisponibles. Vous pouvez réessayer ici.", "Your codes are temporarily unavailable. You can try again here.", "Je codes zijn tijdelijk niet beschikbaar. Je kunt het hier opnieuw proberen."],
+  invalidLink: ["Le lien de confirmation est introuvable. Vérifiez votre e-mail de réservation.", "The confirmation link could not be found. Check your booking email.", "De bevestigingslink is niet gevonden. Controleer je boekingsmail."],
+  paymentConfirmed: ["Paiement confirmé. Chaque équipe utilise son propre code.", "Payment confirmed. Each team uses its own code.", "Betaling bevestigd. Elk team gebruikt zijn eigen code."],
+  emailAccepted: ["L’e-mail de confirmation a été envoyé.", "The confirmation email has been sent.", "De bevestigingsmail is verstuurd."],
+  keepCodes: ["Copiez vos codes pour les garder à portée de main.", "Copy your codes to keep them handy.", "Kopieer je codes zodat je ze bij de hand hebt."],
+  copy: ["Copier", "Copy", "Kopiëren"],
+  copied: ["Code copié.", "Code copied.", "Code gekopieerd."],
+  useCode: ["Utiliser ce code", "Use this code", "Gebruik deze code"],
+  close: ["Fermer", "Close", "Sluiten"],
+};
+
+function commerceText(key) {
+  const index = { fr: 0, en: 1, nl: 2 }[escapeI18nLanguage()] ?? 0;
+  return commerceCopy[key][index];
+}
+
 function renderShop() {
   if (!els.shopList || !els.shopEmpty) return;
+  const loading = initialShopServerSyncPending && !initialShopServerSyncFailed;
+  els.shopList.setAttribute("aria-busy", String(loading));
+  els.shopRetry.hidden = !initialShopServerSyncFailed;
+  els.shopRetry.textContent = commerceText("retry");
   if (canUseBackend() && initialShopServerSyncPending) {
     els.shopList.innerHTML = "";
-    els.shopEmpty.textContent = initialShopServerSyncFailed
-      ? "Connexion au serveur temporairement indisponible. Nouvel essai automatique en cours."
-      : "Chargement des parcours...";
+    els.shopEmpty.textContent = commerceText(loading ? "catalogLoading" : "catalogOffline");
     return;
   }
   const routes = getShopRoutes();
-  const selectedTeamCounts = new Map(
-    $$("[data-shop-player-count]").map((input) => [input.dataset.shopPlayerCount, input.value]),
-  );
-  els.shopEmpty.textContent = routes.length
-    ? ""
-    : "Aucun parcours n\u2019est ouvert \u00e0 la vente pour le moment.";
+  const selections = new Map(Array.from(els.shopList.querySelectorAll("[data-shop-route]"), (form) => [
+    form.dataset.shopRoute,
+    {
+      teams: form.elements.players.value,
+      ready: form.querySelector("[data-shop-ready-v143]")?.checked,
+      preparationOpen: form.querySelector("details")?.open,
+    },
+  ]));
+  els.shopEmpty.textContent = initialShopServerSyncFailed ? commerceText("catalogOffline")
+    : routes.length ? "" : commerceText("catalogEmpty");
+  if (checkoutLaunch?.message === "soldOut" && !routes.some((route) => route.id === checkoutLaunch.routeId)) {
+    els.shopEmpty.textContent = commerceText("soldOut");
+  }
   els.shopList.innerHTML = routes
     .map((route) => {
       const price = getRoutePrice(route);
       const distance = formatRouteDistance(route);
       const coverImage = getRouteCoverImage(route);
-      const teamCount = Math.min(20, Math.max(1, Number(selectedTeamCounts.get(route.id)) || 1));
+      const selection = selections.get(route.id);
+      const teamCount = Math.min(20, Math.max(1, Math.trunc(Number(selection?.teams)) || 1));
       return `
         <article class="shop-route-card">
           <div class="shop-route-visual ${coverImage ? "has-image" : ""}" aria-hidden="true">
-            ${coverImage ? `<img src="${escapeHtml(coverImage.dataUrl)}" alt="" />` : ""}
+            ${coverImage ? `<img src="${escapeHtml(coverImage.dataUrl)}" alt="" loading="lazy" decoding="async" />` : ""}
             <span>${escapeHtml(route.area || "Erez\u00e9e")}</span>
             <strong>${escapeHtml(distance)}</strong>
           </div>
@@ -1883,21 +1990,37 @@ function renderShop() {
             <h3>${escapeHtml(route.title)}</h3>
             <p>${escapeHtml(route.description || "Parcours ext\u00e9rieur \u00e0 Erez\u00e9e.")}</p>
             <div class="metric-strip">
-              <span class="metric">${route.duration || 90} min</span>
+              <span class="metric">${Number(route.duration) || 90} min</span>
               <span class="metric">${escapeHtml(distance)}</span>
-              <span class="metric">${route.puzzles?.length || 0} \u00e9nigmes</span>
-              <span class="metric">${formatPrice(price)} / \u00e9quipe</span>
+              <span class="metric">${route.puzzles?.length || 0} ${route.puzzles?.length === 1 ? "énigme" : "énigmes"}</span>
             </div>
           </div>
           <form class="shop-buy-form" data-shop-route="${escapeHtml(route.id)}">
-            <label>
-              Nombre d\u2019\u00e9quipes
-              <input name="players" type="number" min="1" max="20" value="${teamCount}" data-shop-player-count="${escapeHtml(route.id)}" />
-              <span class="shop-team-note">Maximum conseill\u00e9 : 6 joueurs par \u00e9quipe.</span>
+            <p class="shop-unit-price">${formatPrice(price)} ${commerceText("unit")}</p>
+            <label class="shop-team-field">
+              <span>${commerceText("teams")}</span>
+              <input name="players" type="number" min="1" max="20" value="${teamCount}" inputmode="numeric" required data-shop-player-count="${escapeHtml(route.id)}" />
+              <span class="shop-team-note">${commerceText("teamSize")}</span>
             </label>
-            <strong data-shop-total="${escapeHtml(route.id)}">${formatPrice(price * teamCount)}</strong>
-            <button class="primary-button full-button" type="submit">Acheter</button>
-            <p class="form-message" data-shop-message="${escapeHtml(route.id)}"></p>
+            <div class="shop-total" aria-live="polite" aria-atomic="true">
+              <span>${commerceText("total")}</span>
+              <strong data-shop-total="${escapeHtml(route.id)}">${formatPrice(price * teamCount)}</strong>
+            </div>
+            <details class="shop-reservation-guide-v143"${selection?.preparationOpen ? " open" : ""}>
+              <summary>${commerceText("preparation")}</summary>
+              <ul>
+                <li>${commerceText("phone")}</li>
+                <li>${commerceText("shoes")}</li>
+                <li>${commerceText("conditions")}</li>
+                <li>${commerceText("meetingPoint")}</li>
+              </ul>
+            </details>
+            <label class="shop-ready-check-v143">
+              <input type="checkbox" data-shop-ready-v143${selection?.ready ? " checked" : ""} />
+              <span>${commerceText("ready")}</span>
+            </label>
+            <button class="primary-button full-button" type="submit"${price > 0 ? "" : " disabled"}>${commerceText("book")}</button>
+            <p class="form-message" role="status" data-shop-message="${escapeHtml(route.id)}"></p>
           </form>
         </article>
       `;
@@ -1911,56 +2034,93 @@ function renderShop() {
   $$("[data-shop-route]").forEach((form) => {
     form.addEventListener("submit", startCheckout);
   });
+  updateCheckoutForms();
 }
 
 
 function updateShopTotal(event) {
-  const routeId = event.currentTarget.dataset.shopPlayerCount;
+  const input = event.currentTarget;
+  const routeId = input.dataset.shopPlayerCount;
   const route = getRoute(routeId);
   if (!route) return;
-  const teamCount = Math.min(20, Math.max(1, Number(event.currentTarget.value) || 1));
-  event.currentTarget.value = String(teamCount);
-  const total = els.shopList.querySelector(`[data-shop-total="${routeId}"]`);
+  const teamCount = Math.min(20, Math.max(1, Math.trunc(Number(input.value)) || 1));
+  if (event.type === "change") input.value = String(teamCount);
+  const total = input.form.querySelector("[data-shop-total]");
   if (total) total.textContent = formatPrice(getRoutePrice(route) * teamCount);
 }
 
+function updateCheckoutForms() {
+  for (const form of els.shopList.querySelectorAll("[data-shop-route]")) {
+    const button = form.querySelector("button[type='submit']");
+    const route = getRoute(form.dataset.shopRoute);
+    button.disabled = Boolean(checkoutLaunch?.pending) || getRoutePrice(route) <= 0;
+    const message = form.querySelector("[data-shop-message]");
+    if (checkoutLaunch?.routeId === form.dataset.shopRoute) {
+      message.textContent = commerceText(checkoutLaunch.message);
+      message.dataset.checkoutStatus = "true";
+    } else if (message.dataset.checkoutStatus) {
+      message.textContent = "";
+      delete message.dataset.checkoutStatus;
+    }
+  }
+}
 
 async function startCheckout(event) {
   event.preventDefault();
+  if (checkoutLaunch?.pending) return;
   const form = event.currentTarget;
   const routeId = form.dataset.shopRoute;
   const route = getRoute(routeId);
-  const message = form.querySelector(`[data-shop-message="${routeId}"]`);
-  const teamCount = Math.min(20, Math.max(1, Number(new FormData(form).get("players")) || 1));
-  if (!route || !isRouteVisibleInShop(route)) {
-    if (message) message.textContent = "Ce parcours n\u2019est pas disponible \u00e0 la vente.";
+  const message = form.querySelector("[data-shop-message]");
+  const ready = form.querySelector("[data-shop-ready-v143]");
+  if (!ready.checked) {
+    message.textContent = commerceText("confirmReadiness");
+    ready.focus();
+    return;
+  }
+  const teamCount = Math.min(20, Math.max(1, Math.trunc(Number(form.elements.players.value)) || 1));
+  const unitAmount = Math.round(getRoutePrice(route) * 100);
+  if (!route || !isRouteVisibleInShop(route) || unitAmount <= 0) {
+    message.textContent = commerceText("soldOut");
     return;
   }
   if (!canUseBackend()) {
-    if (message) message.textContent = "Le paiement sera disponible sur le site en ligne.";
+    message.textContent = commerceText("checkoutUnavailable");
     return;
   }
 
-  const button = form.querySelector("button[type='submit']");
-  if (button) button.disabled = true;
-  if (message) message.textContent = "Pr\u00e9paration du paiement s\u00e9curis\u00e9...";
+  const language = escapeI18nLanguage();
+  const key = JSON.stringify([routeId, teamCount, unitAmount, language]);
+  const requestId = checkoutLaunch?.key === key ? checkoutLaunch.requestId : crypto.randomUUID?.();
+  checkoutLaunch = { key, routeId, requestId, pending: true, message: "checkoutPreparing" };
+  updateCheckoutForms();
 
   try {
     const response = await fetch(API_CHECKOUT_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       credentials: "same-origin",
-      body: JSON.stringify({ routeId, teamCount, playerCount: teamCount }),
+      signal: AbortSignal.timeout?.(16000),
+      body: JSON.stringify({ routeId, teamCount, unitAmount, language, requestId }),
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok || !payload.url) {
-      throw new Error(payload.message || "Paiement indisponible pour le moment.");
+    if (payload.code === "PRICE_CHANGED") {
+      checkoutLaunch.message = "priceChanged";
+      await syncDataFromServer({ refreshCatalog: true });
+    } else if (response.status === 404) {
+      checkoutLaunch.message = "soldOut";
+      await syncDataFromServer({ refreshCatalog: true });
+    } else if (response.ok && payload.url) {
+      window.location.assign(payload.url);
+      return;
+    } else {
+      checkoutLaunch.message = "checkoutUnavailable";
     }
-    window.location.href = payload.url;
-  } catch (error) {
-    if (message) message.textContent = error.message || "Paiement indisponible pour le moment.";
-    if (button) button.disabled = false;
+  } catch {
+    checkoutLaunch.message = "checkoutUnavailable";
   }
+  checkoutLaunch.pending = false;
+  updateCheckoutForms();
 }
 
 
@@ -3597,6 +3757,7 @@ async function handleActivation(event) {
     els.activationForm.reset();
     els.activationMessage.textContent = "";
     render();
+    renderCheckoutResult();
     window.setTimeout(() => {
       document.querySelector("#briefing-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
     }, 100);
@@ -5262,26 +5423,117 @@ async function copyCode(code) {
   }
 }
 
-async function handleCheckoutReturn() {
-  if (!canUseBackend()) return;
-  const params = new URLSearchParams(window.location.search);
-  if (params.get("checkout") === "cancel") {
-    showToast("Paiement annule.");
-    window.history.replaceState({}, "", `${window.location.pathname}${window.location.hash || "#player"}`);
+function renderCheckoutResult() {
+  els.checkoutResult.hidden = !checkoutReturn;
+  if (!checkoutReturn) {
+    els.checkoutCodes.replaceChildren();
+    els.checkoutStatus.textContent = "";
     return;
   }
-  if (params.get("checkout") !== "success") return;
-  const sessionId = params.get("session_id");
-  if (!sessionId) return;
 
+  els.checkoutTitle.textContent = checkoutReturn.routeTitle || commerceText("reservation");
+  const status = commerceText(checkoutReturn.message);
+  els.checkoutStatus.textContent = checkoutReturn.codes?.length
+    ? `${status} ${commerceText(checkoutReturn.emailSent ? "emailAccepted" : "keepCodes")}`
+    : status;
+  els.checkoutRetry.textContent = commerceText("retry");
+  els.checkoutRetry.hidden = !checkoutReturn.retry;
+  els.checkoutDismiss.textContent = commerceText("close");
+  els.checkoutDismiss.disabled = checkoutReturnInFlight;
+
+  const allowCodeEntry = !getCurrentTeam();
+  els.checkoutCodes.replaceChildren(...(checkoutReturn.codes || []).map((code) => {
+    const row = document.createElement("li");
+    const value = document.createElement("code");
+    value.textContent = code;
+    row.append(value);
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "secondary-button";
+    copy.textContent = commerceText("copy");
+    copy.setAttribute("aria-label", `${copy.textContent} ${code}`);
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(code);
+        showToast(commerceText("copied"));
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(value);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      }
+    });
+    row.append(copy);
+
+    if (allowCodeEntry) {
+      const useCode = document.createElement("button");
+      useCode.type = "button";
+      useCode.className = "ghost-button";
+      useCode.textContent = commerceText("useCode");
+      useCode.setAttribute("aria-label", `${useCode.textContent} ${code}`);
+      useCode.addEventListener("click", () => {
+        if (getCurrentTeam()) return;
+        els.activationCode.value = code;
+        els.activationCode.focus();
+      });
+      row.append(useCode);
+    }
+    return row;
+  }));
+}
+
+function dismissCheckoutResult() {
+  const state = { ...window.history.state };
+  delete state.escapeCheckoutSession;
+  window.history.replaceState(state, "");
+  checkoutReturn = null;
+  renderCheckoutResult();
+}
+
+async function handleCheckoutReturn() {
+  if (!canUseBackend() || checkoutReturnInFlight) return;
+  const url = new URL(window.location.href);
+  const checkout = url.searchParams.get("checkout");
+  let sessionId = window.history.state?.escapeCheckoutSession;
+  if (checkout === "success" || checkout === "cancel") {
+    sessionId = checkout === "success" ? url.searchParams.get("session_id") : null;
+    url.searchParams.delete("checkout");
+    url.searchParams.delete("session_id");
+    url.hash = checkout === "success" ? "#player" : "#shop";
+    window.history.replaceState({ ...window.history.state, escapeCheckoutSession: sessionId }, "", url);
+    setHashView();
+    if (checkout === "cancel") {
+      showToast(commerceText("checkoutCancelled"));
+      return;
+    }
+  }
+  if (location.hash !== "#player" || (!sessionId && checkout !== "success")) return;
+  if (!/^cs_[A-Za-z0-9_]{1,240}$/.test(sessionId || "")) {
+    checkoutReturn = { message: "invalidLink" };
+    renderCheckoutResult();
+    return;
+  }
+
+  checkoutReturnInFlight = true;
+  checkoutReturn = { message: "verifying" };
+  renderCheckoutResult();
   try {
-    els.activationMessage.textContent = "Recuperation de vos codes d'activation...";
     const response = await fetch(`${API_CHECKOUT_SESSION_URL}?session_id=${encodeURIComponent(sessionId)}`, {
       headers: { Accept: "application/json" },
       cache: "no-store",
       credentials: "same-origin",
+      signal: AbortSignal.timeout?.(16000),
     });
     const payload = await response.json().catch(() => ({}));
+    if (payload.code === "PAYMENT_PENDING") {
+      checkoutReturn = { message: "paymentPending", retry: true };
+      return;
+    }
+    if (response.status === 400 || response.status === 404) {
+      checkoutReturn = { message: "invalidLink" };
+      return;
+    }
     const activationCodes = (Array.isArray(payload.activationCodes)
       ? payload.activationCodes
       : Array.isArray(payload.codes)
@@ -5291,26 +5543,19 @@ async function handleCheckoutReturn() {
       .map((item) => String(item || "").trim())
       .filter(Boolean);
     if (!response.ok || !activationCodes.length) {
-      throw new Error(payload.message || "Les codes ne sont pas encore disponibles.");
+      throw new Error("Codes indisponibles.");
     }
-    data.codes = [];
-
-    renderPlayer();
-    els.activationCode.value = activationCodes[0];
-    const mailInfo = payload.emailSent
-      ? " Un e-mail de confirmation vient aussi d'etre envoye avec tous les codes."
-      : payload.emailConfigured === false
-        ? " L'e-mail de confirmation sera actif des que l'envoi mail sera configure."
-        : "";
-    const codesLabel = activationCodes.length > 1
-      ? `Codes crees : ${activationCodes.join(", ")}. Chaque equipe utilise un code different.`
-      : `Code cree : ${activationCodes[0]}. Vous pouvez le valider pour demarrer.`;
-    els.activationMessage.textContent = `${codesLabel}${mailInfo}`;
-    showToast(payload.emailSent ? "Paiement valide, codes envoyes par e-mail." : "Paiement valide, codes crees.");
-  } catch (error) {
-    els.activationMessage.textContent = error.message || "Impossible de recuperer les codes.";
+    checkoutReturn = {
+      message: "paymentConfirmed",
+      codes: activationCodes,
+      routeTitle: typeof payload.routeTitle === "string" ? payload.routeTitle : "",
+      emailSent: payload.emailSent === true,
+    };
+  } catch {
+    checkoutReturn = { message: "codesUnavailable", retry: true };
   } finally {
-    window.history.replaceState({}, "", `${window.location.pathname}${window.location.hash || "#player"}`);
+    checkoutReturnInFlight = false;
+    renderCheckoutResult();
   }
 }
 
@@ -5355,9 +5600,36 @@ function bindEvents() {
     updateInstallButton();
   });
   updateInstallButton();
+  $("#skip-to-content").addEventListener("click", (event) => {
+    event.preventDefault();
+    $("#main-content").focus();
+  });
+  els.shopRetry.addEventListener("click", () => {
+    initialShopServerSyncFailed = false;
+    renderShop();
+    syncDataFromServer({ refreshCatalog: true });
+  });
+  els.checkoutRetry.addEventListener("click", handleCheckoutReturn);
+  els.checkoutDismiss.addEventListener("click", dismissCheckoutResult);
   window.addEventListener("hashchange", () => {
     setHashView();
-    if (isAdminRouteActive()) syncDataFromServer();
+    if (isAdminRouteActive() || adminFullDataLoadedV191) syncDataFromServer();
+    else if (location.hash === "#player") restorePlayerSessionFromServer();
+    if (location.hash === "#player" && !checkoutReturn) handleCheckoutReturn();
+  });
+  window.addEventListener("online", () => {
+    if (!serverSyncEnabled) {
+      window.clearTimeout(serverReconnectTimer);
+      serverReconnectTimer = null;
+      syncDataFromServer();
+    }
+    if (checkoutReturn?.retry) handleCheckoutReturn();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted && checkoutLaunch?.pending) {
+      checkoutLaunch = null;
+      updateCheckoutForms();
+    }
   });
   window.addEventListener("beforeunload", () => {
     stopGeolocationWatch();
@@ -5367,7 +5639,10 @@ function bindEvents() {
   els.activationForm.addEventListener("submit", handleActivation);
   els.startAdventureButton?.addEventListener("click", startAdventure);
   els.briefingLocateButton?.addEventListener("click", locateBriefingStart);
-  els.resetSessionButton.addEventListener("click", resetSession);
+  els.resetSessionButton.addEventListener("click", () => {
+    resetSession();
+    renderCheckoutResult();
+  });
   els.editTeamButton.addEventListener("click", openTeamNameEditor);
   els.teamNameForm.addEventListener("submit", saveTeamName);
   els.hintButton.addEventListener("click", requestHint);
@@ -5477,33 +5752,12 @@ function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
   if (!["http:", "https:"].includes(location.protocol)) return;
 
-  navigator.serviceWorker.register("service-worker.js?v=201")
-    .then((registration) => {
-      registration.update().catch(() => {});
-      let updateHandled = false;
-      navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (updateHandled) return;
-        updateHandled = true;
-
-        const currentTeam = getCurrentTeam();
-        if (currentTeam || isAdminRouteActive()) {
-          showToast("Nouvelle version installee. Actualisez la page quand possible.");
-          return;
-        }
-
-        try {
-          const lockKey = "escape-erezee-sw-reload-lock";
-          const lockedUntil = Number(sessionStorage.getItem(lockKey) || 0);
-          if (Date.now() < lockedUntil) return;
-          sessionStorage.setItem(lockKey, String(Date.now() + 5000));
-        } catch {
-          // Session storage can be unavailable on some private browsers.
-        }
-
-        window.location.reload();
-      });
-    })
-    .catch(() => {});
+  if (navigator.serviceWorker.controller) {
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      showToast("Nouvelle version installée. Actualisez la page quand vous êtes prêt.");
+    }, { once: true });
+  }
+  navigator.serviceWorker.register("service-worker.js").catch(() => {});
 }
 
 bindEvents();
@@ -5511,7 +5765,8 @@ startTicker();
 registerServiceWorker();
 window.setTimeout(() => {
   setHashView();
-  syncDataFromServer().finally(handleCheckoutReturn);
+  handleCheckoutReturn();
+  syncDataFromServer();
 }, 0);
 
 
@@ -7064,6 +7319,7 @@ function escapeI18nSetLanguage(lang, options = {}) {
     if (typeof renderShop === "function") renderShop();
     if (typeof renderPlayer === "function") renderPlayer();
   }
+  if (checkoutReturn) renderCheckoutResult();
   window.setTimeout(escapeI18nApplyDom, 0);
 }
 
@@ -8906,76 +9162,6 @@ function escapeGrowthV143(value) {
     .replace(/'/g, "&#039;");
 }
 
-function routeLevelV143(route) {
-  const count = Array.isArray(route?.puzzles) ? route.puzzles.length : 0;
-  if (count >= 8) return "Challenge";
-  if (count >= 5) return "Intermediaire";
-  return "Familial";
-}
-
-function routeDepartureV143(route) {
-  const first = Array.isArray(route?.puzzles) ? route.puzzles[0] : null;
-  return first?.place || route?.area || "Point de depart indique dans le briefing";
-}
-
-function routeChecklistV143(route) {
-  return [
-    "Smartphone charge et batterie externe conseillee",
-    "Chaussures adaptees a la marche exterieure",
-    "Verifier la meteo et les periodes de chasse",
-    "Se rendre au point de depart avant de commencer",
-  ];
-}
-
-function validateShopReadinessV143(event) {
-  const form = event.currentTarget;
-  const checkbox = form.querySelector("[data-shop-ready-v143]");
-  const message = form.querySelector("[data-shop-message]");
-  if (checkbox && !checkbox.checked) {
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    if (message) message.textContent = "Confirmez les informations pratiques avant de passer au paiement.";
-    checkbox.focus();
-  }
-}
-
-function enhanceShopCardsV143() {
-  if (!els.shopList) return;
-  Array.from(els.shopList.querySelectorAll("[data-shop-route]")).forEach(function (form) {
-    const routeId = form.dataset.shopRoute;
-    const route = getRoute(routeId);
-    if (!route || form.dataset.growthEnhancedV143 === "1") return;
-    form.dataset.growthEnhancedV143 = "1";
-    const button = form.querySelector("button[type='submit']");
-    if (button) button.textContent = "Reserver maintenant";
-    const participantsInput = form.querySelector("[name='players']");
-    const total = form.querySelector("[data-shop-total]");
-    const guide = document.createElement("div");
-    guide.className = "shop-reservation-guide-v143";
-    guide.innerHTML = [
-      '<div class="shop-guide-summary-v143">',
-        '<span>' + escapeGrowthV143(route.duration || 90) + ' min</span>',
-        '<span>' + escapeGrowthV143(routeLevelV143(route)) + '</span>',
-        '<span>' + escapeGrowthV143(route.puzzles?.length || 0) + ' enigmes</span>',
-      '</div>',
-      '<p><strong>Point de depart :</strong> ' + escapeGrowthV143(routeDepartureV143(route)) + '</p>',
-      '<ul>' + routeChecklistV143(route).map(function (item) { return '<li>' + escapeGrowthV143(item) + '</li>'; }).join('') + '</ul>',
-      '<label class="shop-ready-check-v143"><input type="checkbox" data-shop-ready-v143 /> J&#039;ai verifie les informations pratiques</label>',
-    ].join("");
-    form.insertBefore(guide, button || form.lastChild);
-    if (participantsInput && total) {
-      const update = function () {
-        const players = Math.min(20, Math.max(1, Number(participantsInput.value) || 1));
-        const price = getRoutePrice(route) * players;
-        total.setAttribute("aria-label", "Total reservation " + formatPrice(price));
-      };
-      participantsInput.addEventListener("input", update);
-      update();
-    }
-    form.addEventListener("submit", validateShopReadinessV143, { capture: true });
-  });
-}
-
 function ensurePrepAndReviewSectionsV143() {
   const shopView = document.querySelector("#shop-view");
   const shopPanel = document.querySelector(".shop-panel");
@@ -9005,16 +9191,13 @@ function ensurePrepAndReviewSectionsV143() {
     const reviews = document.createElement("section");
     reviews.className = "customer-reviews-v143";
     reviews.id = "customer-reviews-v143";
+    reviews.hidden = true;
     reviews.innerHTML = [
       '<div class="reviews-head-v143">',
         '<p class="section-label">Avis clients</p>',
         '<h2>Ils ont joue en Ardenne</h2>',
       '</div>',
-      '<div class="reviews-grid-v143">',
-        '<article><strong>★★★★★</strong><p>Super activite en famille, les enfants ont adore !</p><span>- Sophie</span></article>',
-        '<article><strong>★★★★★</strong><p>Une belle decouverte de la region tout en s&#039;amusant.</p><span>- Julien</span></article>',
-        '<article><strong>★★★★★</strong><p>Parcours clair, nature superbe et enigmes bien dosees.</p><span>- Marie</span></article>',
-      '</div>',
+      '<div class="reviews-grid-v143"></div>',
     ].join("");
     document.querySelector("#before-you-go-v143")?.insertAdjacentElement("afterend", reviews);
   }
@@ -9190,7 +9373,6 @@ function installGrowthSuiteV143() {
   const previousRenderShopV143 = renderShop;
   renderShop = function renderShopWithGrowthV143() {
     const result = previousRenderShopV143.apply(this, arguments);
-    enhanceShopCardsV143();
     ensurePrepAndReviewSectionsV143();
     return result;
   };
@@ -9461,15 +9643,26 @@ if (typeof reviewInputsV145 === 'function') {
 
 if (typeof renderReviewsV145 === 'function') {
   renderReviewsV145 = function renderReviewsV165() {
-    const section = document.querySelector('#customer-reviews-v143');
-    const grid = section?.querySelector('.reviews-grid-v143');
     const reviews = Array.isArray(publicGrowthSettingsV145?.reviews) ? publicGrowthSettingsV145.reviews.slice(0, 6) : [];
-    if (grid && reviews.length) {
+    const home = document.querySelector('#home-review-list');
+    if (home) {
+      home.closest('section').hidden = !reviews.length;
+      home.innerHTML = reviews.slice(0, 3).map((review) => (
+        '<figure><div>' + escV145(starsV145(review.rating)) + '</div><blockquote>' +
+        escV145(review.text) + '</blockquote><figcaption>' + escV145(review.name) + '</figcaption></figure>'
+      )).join('');
+    }
+
+    const section = document.querySelector('#customer-reviews-v143');
+    if (!section) return;
+    section.hidden = !reviews.length;
+    const grid = section?.querySelector('.reviews-grid-v143');
+    if (grid) {
       grid.innerHTML = reviews.map(function (review) {
         return '<article><strong>' + escV145(starsV145(review.rating)) + '</strong><p>' + escV145(review.text) + '</p><span>- ' + escV145(review.name) + '</span></article>';
       }).join('');
     }
-    if (!section) return;
+    if (!reviews.length) return;
     let cta = section.querySelector('.reviews-cta-v165');
     if (!cta) {
       cta = document.createElement('div');
@@ -10460,21 +10653,6 @@ if (typeof renderFinishPanel === "function" && !window.__reviewRoutineFinishWrap
       .replace(/'/g, "&#039;");
   }
 
-  function routeById(routeId) {
-    if (typeof getRoute === "function") return getRoute(routeId);
-    return (Array.isArray(data?.routes) ? data.routes : []).find(function (route) { return route.id === routeId; }) || null;
-  }
-
-  function routePrice(route) {
-    if (typeof getRoutePrice === "function") return getRoutePrice(route);
-    return Number(route?.pricePerPlayer || route?.price || 0) || 0;
-  }
-
-  function priceLabel(value) {
-    if (typeof formatPrice === "function") return formatPrice(value);
-    return String(value || 0) + " EUR";
-  }
-
   function currentTeamSafe() {
     try {
       return typeof getCurrentTeam === "function" ? getCurrentTeam() : null;
@@ -10507,75 +10685,6 @@ if (typeof renderFinishPanel === "function" && !window.__reviewRoutineFinishWrap
     } catch {
       return { solved: 0, total: route?.puzzles?.length || 0, percent: 0 };
     }
-  }
-
-  function ensureShopGuide() {
-    const shopPanel = document.querySelector(".shop-panel");
-    if (!shopPanel || document.querySelector("#ux-shop-guide-v173")) return;
-    const guide = document.createElement("section");
-    guide.id = "ux-shop-guide-v173";
-    guide.className = "ux-shop-guide-v173";
-    guide.setAttribute("aria-label", "Comment reserver");
-    guide.innerHTML = [
-      '<div class="ux-guide-title-v173">',
-        '<p class="section-label">Reservation simple</p>',
-        '<h2>Choisissez, payez, jouez</h2>',
-      '</div>',
-      '<ol class="ux-guide-steps-v173">',
-        '<li><strong>1</strong><span>Choisissez un parcours</span></li>',
-        '<li><strong>2</strong><span>Paiement securise</span></li>',
-        '<li><strong>3</strong><span>Code recu par email</span></li>',
-        '<li><strong>4</strong><span>Depart verifie par GPS</span></li>',
-      '</ol>',
-    ].join("");
-    shopPanel.insertAdjacentElement("beforebegin", guide);
-  }
-
-  function enhanceShopCards() {
-    ensureShopGuide();
-    document.querySelectorAll(".shop-route-card").forEach(function (card) {
-      const form = card.querySelector("[data-shop-route]");
-      const route = routeById(form?.dataset?.shopRoute || "");
-      if (!route) return;
-
-      card.dataset.uxReadyV173 = "1";
-      const copy = card.querySelector(".shop-route-copy");
-      if (copy && !copy.querySelector(".ux-route-highlights-v173")) {
-        const duration = Number(route.duration || 90);
-        const puzzleCount = route.puzzles?.length || 0;
-        const tone = duration <= 75 ? "Ideal pour debuter" : puzzleCount >= 15 ? "Aventure complete" : "Balade ludique";
-        const distance = route.distance ? esc(route.distance) : "parcours exterieur";
-        copy.insertAdjacentHTML("beforeend", [
-          '<div class="ux-route-highlights-v173">',
-            '<span>' + esc(tone) + '</span>',
-            '<span>' + esc(distance) + '</span>',
-            '<span>Code email inclus</span>',
-          '</div>',
-        ].join(""));
-      }
-
-      if (form && !form.querySelector(".ux-buy-summary-v173")) {
-        const price = priceLabel(routePrice(route));
-        form.insertAdjacentHTML("afterbegin", [
-          '<div class="ux-buy-summary-v173">',
-            '<strong>' + esc(price) + ' / equipe</strong>',
-            '<span>Total selon le nombre d\'equipes</span>',
-          '</div>',
-        ].join(""));
-      }
-
-      const button = form?.querySelector("button[type='submit']");
-      if (button && !button.dataset.uxTextV173) {
-        button.dataset.uxTextV173 = "1";
-        button.textContent = "Reserver ce parcours";
-      }
-
-      const message = form?.querySelector(".form-message");
-      if (message) {
-        message.setAttribute("aria-live", "polite");
-        message.setAttribute("aria-atomic", "true");
-      }
-    });
   }
 
   function enhanceCodeEntry() {
@@ -10769,17 +10878,6 @@ if (typeof renderFinishPanel === "function" && !window.__reviewRoutineFinishWrap
       enhanceAdmin();
       return;
     }
-    enhanceShopCards();
-  }
-
-  if (typeof renderShop === "function" && !renderShop.__uxWrappedV173) {
-    const previousRenderShopV173 = renderShop;
-    renderShop = function renderShopUxV173() {
-      const result = previousRenderShopV173.apply(this, arguments);
-      window.setTimeout(enhanceShopCards, 0);
-      return result;
-    };
-    renderShop.__uxWrappedV173 = true;
   }
 
   if (typeof renderPlayer === "function" && !renderPlayer.__uxWrappedV173) {
@@ -10808,88 +10906,6 @@ if (typeof renderFinishPanel === "function" && !window.__reviewRoutineFinishWrap
   });
   window.addEventListener("hashchange", function () { window.setTimeout(applyUx, 300); });
   window.setTimeout(applyUx, 700);
-})();
-
-
-/* team-price-layout-v174 */
-(function initTeamPriceLayoutV174() {
-  if (window.__teamPriceLayoutV174) return;
-  window.__teamPriceLayoutV174 = true;
-
-  function applyTeamPriceLabels() {
-    if (location.hash === "#player") return;
-    document.querySelectorAll(".shop-route-card").forEach(function (card) {
-      card.querySelectorAll(".metric").forEach(function (metric) {
-        metric.textContent = metric.textContent.replace(new RegExp("/ personne|/ pers\\.", "gi"), "/ equipe");
-      });
-
-      const playersLabel = card.querySelector(".shop-buy-form label");
-      if (playersLabel) {
-        const input = playersLabel.querySelector("input");
-        playersLabel.childNodes.forEach(function (node) {
-          if (node.nodeType === Node.TEXT_NODE && node.textContent.trim()) {
-            node.textContent = "Nombre d'equipes ";
-          }
-        });
-        if (input) {
-          input.setAttribute("aria-label", "Nombre d'equipes");
-        }
-      }
-
-      const form = card.querySelector("[data-shop-route]");
-      const routeId = form?.dataset?.shopRoute || "";
-      const route = typeof getRoute === "function" ? getRoute(routeId) : null;
-      const total = route && card.querySelector("[data-shop-total]");
-      if (route && total && typeof getRoutePrice === "function" && typeof formatPrice === "function") {
-        const countInput = card.querySelector("[data-shop-player-count]");
-        const teamCount = Math.min(20, Math.max(1, Number(countInput?.value) || 1));
-        total.textContent = formatPrice(getRoutePrice(route) * teamCount);
-      }
-
-      const summaryStrong = card.querySelector(".ux-buy-summary-v173 strong");
-      if (summaryStrong) summaryStrong.textContent = summaryStrong.textContent.replace(new RegExp("/ personne", "gi"), "/ equipe");
-      const summaryNote = card.querySelector(".ux-buy-summary-v173 span");
-      if (summaryNote) summaryNote.textContent = "Total selon le nombre d'equipes";
-    });
-
-    document.querySelectorAll(".route-card .metric").forEach(function (metric) {
-      metric.textContent = metric.textContent.replace(new RegExp("/ pers\\.|/ personne", "gi"), "/ equipe");
-    });
-
-    document.querySelectorAll("label").forEach(function (label) {
-      label.childNodes.forEach(function (node) {
-        if (node.nodeType === Node.TEXT_NODE && /Prix par personne/i.test(node.textContent)) {
-          node.textContent = node.textContent.replace(/Prix par personne/i, "Prix par equipe");
-        }
-      });
-    });
-  }
-
-  if (typeof updateShopTotal === "function" && !updateShopTotal.__teamPriceV174) {
-    const previousUpdateShopTotalV174 = updateShopTotal;
-    updateShopTotal = function updateShopTotalTeamPriceV174(event) {
-      previousUpdateShopTotalV174.apply(this, arguments);
-      const routeId = event?.currentTarget?.dataset?.shopPlayerCount;
-      const route = routeId && typeof getRoute === "function" ? getRoute(routeId) : null;
-      const total = routeId && document.querySelector('[data-shop-total="' + routeId + '"]');
-      if (route && total && typeof getRoutePrice === "function" && typeof formatPrice === "function") {
-        const teamCount = Math.min(20, Math.max(1, Number(event?.currentTarget?.value) || 1));
-        total.textContent = formatPrice(getRoutePrice(route) * teamCount);
-      }
-      applyTeamPriceLabels();
-    };
-    updateShopTotal.__teamPriceV174 = true;
-  }
-
-  function run() {
-    applyTeamPriceLabels();
-    window.setTimeout(applyTeamPriceLabels, 500);
-  }
-
-  document.addEventListener("DOMContentLoaded", run);
-  window.addEventListener("hashchange", function () { window.setTimeout(run, 250); });
-  window.setInterval(applyTeamPriceLabels, 3000);
-  run();
 })();
 
 

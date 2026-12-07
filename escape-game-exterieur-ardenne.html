@@ -89,36 +89,7 @@
       <p>Stock & Sevrin Escape Games - parcours d'énigmes extérieurs à Érezée.</p>
       <a href="/index.html#shop">Voir les parcours disponibles</a>
     </footer>
-    <script id="image-health-v157">
-(function () {
-  var fallback = "/assets/seo/escape-game-ardenne-v158.svg?v=158";
-  function applyFallback(img) {
-    if (!img || img.dataset.imageHealthFallback === "1") return;
-    var src = img.currentSrc || img.getAttribute("src") || "";
-    if (!src || src.indexOf("data:") === 0 || src.indexOf("tile.openstreetmap.org") !== -1) return;
-    img.dataset.imageHealthFallback = "1";
-    img.classList.add("image-fallback-applied");
-    img.src = fallback;
-  }
-  document.addEventListener("error", function (event) {
-    if (event.target && event.target.tagName === "IMG") applyFallback(event.target);
-  }, true);
-})();
-</script>
-    <script id="image-bank-v159">
-(function () {
-  var fallback = "/assets/seo/blog-ardenne-v158.svg?v=158";
-  document.addEventListener("error", function (event) {
-    var img = event.target;
-    if (!img || img.tagName !== "IMG" || img.dataset.imageBankFallback === "1") return;
-    var src = img.currentSrc || img.getAttribute("src") || "";
-    if (!src || src.indexOf("data:") === 0 || src.indexOf("tile.openstreetmap.org") !== -1) return;
-    if (src.indexOf("assets/") === -1) return;
-    img.dataset.imageBankFallback = "1";
-    img.classList.add("image-bank-fallback");
-    img.src = fallback;
-  }, true);
-})();
-</script>
+    <script src="/image-fallback.js?v=202" data-fallback-src="/assets/seo/escape-game-ardenne-v158.svg?v=158"></script>
+    <script src="/image-bank.js?v=202"></script>
   </body>
 </html>
