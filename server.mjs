@@ -4165,6 +4165,10 @@ function publicCoverPathV189(route) {
   if (title.includes("vicinal")) return "/assets/home-hero-vicinal-v90.jpg?v=90";
   if (title.includes("lanterne")) return "/assets/home-hero-ardenne-v88.jpg?v=88";
   if (title.includes("damedesoy")) return "/assets/experience/observation-patrimoine-640.jpg?v=181";
+  if (route?.id === "route-a292196a") {
+    const cover = externalizeImageV189(route.coverImage);
+    if (cover?.dataUrl?.startsWith("/api/player/media/")) return cover.dataUrl;
+  }
   return "/assets/experience/famille-village-640.jpg?v=181";
 }
 
