@@ -1231,7 +1231,7 @@ function openArrivalModal(message) {
   els.arrivalModalMessage.textContent = text;
   els.arrivalModal.classList.remove("is-hidden");
   updateModalLock();
-  els.arrivalModalCloseButton?.focus();
+  $("#arrival-modal-title")?.focus({ preventScroll: true });
   return true;
 }
 
@@ -1239,6 +1239,9 @@ function closeArrivalModal() {
   if (!els.arrivalModal) return;
   els.arrivalModal.classList.add("is-hidden");
   updateModalLock();
+  if (location.hash === "#player" && !els.riddleCard.classList.contains("is-hidden")) {
+    els.stepTitle.focus({ preventScroll: true });
+  }
   scrollToPlayerFocusV199();
 }
 
@@ -2643,7 +2646,12 @@ function renderPlayer() {
   if (geolocationWatchId !== null) {
     geolocationWatchPuzzleId = currentPuzzle.id;
   }
-  if (guidanceVisible) renderPlayerMap(team, currentPuzzle);
+  if (guidanceVisible) {
+    const destination = $("#player-navigation-target");
+    const place = publicPuzzleTextV156(route, currentPuzzle, "place");
+    if (destination.textContent !== place) destination.textContent = place;
+    renderPlayerMap(team, currentPuzzle);
+  }
   els.stepNumber.textContent = String(Math.max(currentIndex + 1, 1));
   els.stepPlace.textContent = publicPuzzleTextV156(route, currentPuzzle, "place");
   els.stepTitle.textContent = publicPuzzleTextV156(route, currentPuzzle, "title");
@@ -3550,7 +3558,7 @@ function renderAnswerZone(team, route, puzzle, unlocked) {
     <form class="answer-form" id="text-answer-form">
       <label for="text-answer">Réponse</label>
       <div class="answer-actions">
-        <input id="text-answer" name="text-answer" autocomplete="off" required />
+        <input id="text-answer" name="text-answer" autocomplete="off" enterkeyhint="done" aria-describedby="answer-message" required />
         <button class="primary-button" type="submit">Valider</button>
       </div>
     </form>
@@ -3561,6 +3569,29 @@ function renderAnswerZone(team, route, puzzle, unlocked) {
     if (!context.team || !context.route || !context.puzzle) return;
     submitTextAnswer(context.team, context.route, context.puzzle);
   });
+}
+
+function keepPlayerAnswerVisible() {
+  const view = els.views.player;
+  const viewport = window.visualViewport;
+  const keyboardRoom = viewport && viewport.scale <= 1.01 && location.hash === "#player"
+    ? Math.round(window.innerHeight - viewport.height)
+    : 0;
+  if (keyboardRoom < 80) {
+    view.style.removeProperty("--player-answer-keyboard-room");
+    return;
+  }
+
+  const input = document.activeElement;
+  if (input?.id !== "text-answer") return;
+  view.style.setProperty("--player-answer-keyboard-room", `${keyboardRoom}px`);
+  const controls = input.closest(".answer-actions").getBoundingClientRect();
+  const margin = 12;
+  const bounds = controls.height <= viewport.height - margin * 2 ? controls : input.getBoundingClientRect();
+  const top = viewport.offsetTop + margin;
+  const bottom = viewport.offsetTop + viewport.height - margin;
+  const offset = bounds.bottom > bottom ? bounds.bottom - bottom : Math.min(0, bounds.top - top);
+  if (offset) window.scrollBy({ top: offset, behavior: "instant" });
 }
 
 function renderHint(team, puzzle, unlocked) {
@@ -5689,6 +5720,8 @@ function bindEvents() {
   els.editTeamButton.addEventListener("click", openTeamNameEditor);
   els.teamNameForm.addEventListener("submit", saveTeamName);
   els.hintButton.addEventListener("click", requestHint);
+  els.answerZone.addEventListener("focusin", keepPlayerAnswerVisible);
+  window.visualViewport?.addEventListener("resize", keepPlayerAnswerVisible);
   els.locateButton.addEventListener("click", locatePlayer);
   els.demoUnlockButton?.addEventListener("click", unlockCurrentPuzzleByDemo);
   els.adminLoginForm.addEventListener("submit", handleAdminLogin);

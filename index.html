@@ -388,13 +388,11 @@
 
               <article class="map-panel" aria-label="Carte du parcours">
                 <button class="navigation-close-button" id="player-navigation-close" type="button" aria-label="Quitter le mode guidage">Quitter le guidage</button>
-                <div class="map-canvas player-map" id="player-map" aria-label="Carte terrain">
-                  <div class="map-tiles" aria-hidden="true"></div>
-                  <div class="map-layer" aria-hidden="true"></div>
-                  <div class="map-attribution">© OpenStreetMap</div>
-                  <div class="player-map-north" id="player-map-north" aria-hidden="true"><span>↑</span><b>N</b></div>
-                </div>
                 <div class="player-navigation-summary" id="player-navigation-summary" aria-live="polite">
+                  <p class="player-navigation-destination">
+                    <span data-static-i18n-v130><span data-lang-static="fr">Rejoignez la zone indiquée</span><span data-lang-static="en">Head to the marked area</span><span data-lang-static="nl">Ga naar de aangegeven zone</span></span>
+                    <strong id="player-navigation-target"></strong>
+                  </p>
                   <div class="player-navigation-arrow-block">
                     <span class="player-navigation-arrow" id="player-navigation-arrow" aria-hidden="true">↑</span>
                     <small id="player-navigation-direction">Direction générale</small>
@@ -404,6 +402,12 @@
                     <span id="player-navigation-distance-label">Activez votre position</span>
                     <small id="player-navigation-signal"></small>
                   </div>
+                </div>
+                <div class="map-canvas player-map" id="player-map" aria-label="Carte terrain">
+                  <div class="map-tiles" aria-hidden="true"></div>
+                  <div class="map-layer" aria-hidden="true"></div>
+                  <div class="map-attribution">© OpenStreetMap</div>
+                  <div class="player-map-north" id="player-map-north" aria-hidden="true"><span>↑</span><b>N</b></div>
                 </div>
                 <p class="player-navigation-safety" id="player-navigation-safety">Suivez les chemins autorisés et arrêtez-vous pour consulter l’écran.</p>
                 <div class="player-map-guide" id="player-map-guidance" aria-live="polite">
@@ -428,18 +432,18 @@
                   <span class="step-number" id="step-number">1</span>
                   <div>
                     <p id="step-place">Ancienne gare</p>
-                    <h3 id="step-title">Première énigme</h3>
+                    <h3 id="step-title" tabindex="-1">Première énigme</h3>
                   </div>
                 </div>
                 <p class="riddle-text" id="riddle-text"></p>
-                <div class="riddle-media is-hidden" id="riddle-media"></div>
-                <div id="answer-zone"></div>
                 <div class="hint-row">
-                  <button class="secondary-button" type="button" id="hint-button">
+                  <button class="secondary-button" type="button" id="hint-button" aria-describedby="hint-state">
                     Indice
                   </button>
                   <span id="hint-state"></span>
                 </div>
+                <div class="riddle-media is-hidden" id="riddle-media"></div>
+                <div id="answer-zone"></div>
                 <p class="form-message" id="answer-message" role="status"></p>
               </article>
             </section>
@@ -898,14 +902,13 @@
       </footer>
     </div>
 
-    <div class="arrival-modal is-hidden" id="arrival-modal" role="dialog" aria-modal="true" aria-labelledby="arrival-modal-title">
+    <div class="arrival-modal is-hidden" id="arrival-modal" role="dialog" aria-modal="true" aria-labelledby="arrival-modal-title" aria-describedby="arrival-modal-message">
       <button class="arrival-modal-backdrop" type="button" aria-label="Fermer le message" data-close-arrival-modal></button>
       <section class="arrival-modal-panel">
         <button class="arrival-modal-close" type="button" id="arrival-modal-close" aria-label="Fermer le message">&times;</button>
-        <p class="section-label">Zone atteinte</p>
-        <h2 id="arrival-modal-title">Vous y &ecirc;tes</h2>
+        <h2 id="arrival-modal-title" tabindex="-1" data-static-i18n-v130><span data-lang-static="fr">Vous y êtes</span><span data-lang-static="en">You’ve arrived</span><span data-lang-static="nl">Je bent er</span></h2>
         <p id="arrival-modal-message"></p>
-        <button class="primary-button full-button" type="button" id="arrival-modal-ok">Continuer</button>
+        <button class="primary-button full-button" type="button" id="arrival-modal-ok" data-static-i18n-v130><span data-lang-static="fr">Ouvrir l’énigme</span><span data-lang-static="en">Open the puzzle</span><span data-lang-static="nl">Open het raadsel</span></button>
       </section>
     </div>
 
