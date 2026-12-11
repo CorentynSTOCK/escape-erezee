@@ -1592,10 +1592,21 @@ textarea {
   white-space: normal;
 }
 
+#text-answer-form .answer-actions {
+  display: flex;
+  flex-wrap: wrap;
+}
+
 #riddle-card #text-answer {
-  min-width: 0;
+  flex: 1 1 8ch;
+  min-width: min(100%, 8ch);
   min-height: 44px;
   font-size: max(16px, 1rem);
+}
+
+#text-answer-form button[type="submit"] {
+  flex: 0 0 auto;
+  max-width: 100%;
 }
 
 #player-view {

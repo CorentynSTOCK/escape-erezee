@@ -1225,13 +1225,61 @@ function updateModalLock() {
   document.body.classList.toggle("has-modal", Boolean(imageViewerOpen || arrivalModalOpen));
 }
 
+let arrivalAudioContext;
+
+function prepareArrivalSound(event) {
+  if (!event.isTrusted || arrivalAudioContext?.state === "running") return;
+  const AudioContext = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContext) return;
+  try {
+    if (!arrivalAudioContext || arrivalAudioContext.state === "closed") {
+      arrivalAudioContext = new AudioContext();
+    }
+    arrivalAudioContext.resume().catch(() => {});
+  } catch {
+    // The arrival confirmation remains usable when audio is unavailable.
+  }
+}
+
+async function playArrivalSound() {
+  const context = arrivalAudioContext;
+  if (!context || context.state === "closed" || document.hidden) return;
+  try {
+    if (context.state !== "running") await context.resume();
+    if (context.state !== "running" || els.arrivalModal.classList.contains("is-hidden")) return;
+
+    const start = context.currentTime + 0.01;
+    [659.25, 880].forEach((frequency, index) => {
+      const time = start + index * 0.12;
+      const note = context.createOscillator();
+      const envelope = context.createGain();
+      note.frequency.value = frequency;
+      envelope.gain.setValueAtTime(0, time);
+      envelope.gain.linearRampToValueAtTime(0.13, time + 0.02);
+      envelope.gain.exponentialRampToValueAtTime(0.001, time + 0.21);
+      note.connect(envelope);
+      envelope.connect(context.destination);
+      note.addEventListener("ended", () => {
+        note.disconnect();
+        envelope.disconnect();
+      }, { once: true });
+      note.start(time);
+      note.stop(time + 0.22);
+    });
+  } catch {
+    // A blocked or interrupted audio context must not interfere with the game.
+  }
+}
+
 function openArrivalModal(message) {
   const text = String(message || "").trim();
   if (!els.arrivalModal || !els.arrivalModalMessage || !text) return false;
+  const opening = els.arrivalModal.classList.contains("is-hidden");
   els.arrivalModalMessage.textContent = text;
   els.arrivalModal.classList.remove("is-hidden");
   updateModalLock();
   $("#arrival-modal-title")?.focus({ preventScroll: true });
+  if (opening) void playArrivalSound();
   return true;
 }
 
@@ -3574,24 +3622,45 @@ function renderAnswerZone(team, route, puzzle, unlocked) {
 function keepPlayerAnswerVisible() {
   const view = els.views.player;
   const viewport = window.visualViewport;
-  const keyboardRoom = viewport && viewport.scale <= 1.01 && location.hash === "#player"
-    ? Math.round(window.innerHeight - viewport.height)
-    : 0;
+  const inPlayerView = viewport && viewport.scale <= 1.01 && location.hash === "#player";
+  const keyboardRoom = inPlayerView ? Math.round(window.innerHeight - viewport.height) : 0;
   if (keyboardRoom < 80) {
     view.style.removeProperty("--player-answer-keyboard-room");
-    return;
   }
 
   const input = document.activeElement;
-  if (input?.id !== "text-answer") return;
-  view.style.setProperty("--player-answer-keyboard-room", `${keyboardRoom}px`);
+  if (!inPlayerView || input?.id !== "text-answer") return;
+  if (keyboardRoom >= 80) {
+    view.style.setProperty("--player-answer-keyboard-room", `${keyboardRoom}px`);
+  }
   const controls = input.closest(".answer-actions").getBoundingClientRect();
   const margin = 12;
   const bounds = controls.height <= viewport.height - margin * 2 ? controls : input.getBoundingClientRect();
   const top = viewport.offsetTop + margin;
   const bottom = viewport.offsetTop + viewport.height - margin;
   const offset = bounds.bottom > bottom ? bounds.bottom - bottom : Math.min(0, bounds.top - top);
-  if (offset) window.scrollBy({ top: offset, behavior: "instant" });
+  if (Math.abs(offset) > 1) window.scrollBy({ top: offset, behavior: "instant" });
+}
+
+let playerAnswerVisibilityFrame = 0;
+let playerAnswerVisibilityTimer = 0;
+
+function schedulePlayerAnswerVisibility(event) {
+  // Safari can keep moving the visible viewport after the keyboard has resized it.
+  if (event.type === "scroll" && !playerAnswerVisibilityTimer) return;
+  if (!playerAnswerVisibilityFrame) {
+    playerAnswerVisibilityFrame = requestAnimationFrame(() => {
+      playerAnswerVisibilityFrame = 0;
+      keepPlayerAnswerVisible();
+    });
+  }
+  if (event.type !== "scroll") {
+    clearTimeout(playerAnswerVisibilityTimer);
+    playerAnswerVisibilityTimer = window.setTimeout(() => {
+      playerAnswerVisibilityTimer = 0;
+      keepPlayerAnswerVisible();
+    }, 350);
+  }
 }
 
 function renderHint(team, puzzle, unlocked) {
@@ -5720,8 +5789,10 @@ function bindEvents() {
   els.editTeamButton.addEventListener("click", openTeamNameEditor);
   els.teamNameForm.addEventListener("submit", saveTeamName);
   els.hintButton.addEventListener("click", requestHint);
-  els.answerZone.addEventListener("focusin", keepPlayerAnswerVisible);
-  window.visualViewport?.addEventListener("resize", keepPlayerAnswerVisible);
+  els.views.player.addEventListener("click", prepareArrivalSound, { capture: true });
+  els.answerZone.addEventListener("focusin", schedulePlayerAnswerVisibility);
+  window.visualViewport?.addEventListener("resize", schedulePlayerAnswerVisibility);
+  window.visualViewport?.addEventListener("scroll", schedulePlayerAnswerVisibility);
   els.locateButton.addEventListener("click", locatePlayer);
   els.demoUnlockButton?.addEventListener("click", unlockCurrentPuzzleByDemo);
   els.adminLoginForm.addEventListener("submit", handleAdminLogin);
