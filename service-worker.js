@@ -1,10 +1,10 @@
 const CACHE_PREFIX = "escape-erezee-";
-const CACHE_NAME = CACHE_PREFIX + "v203";
+const CACHE_NAME = CACHE_PREFIX + "v204";
 const APP_SHELL = [
   "./index.html",
-  "./styles.css?v=203",
-  "./app.js?v=203",
-  "./image-fallback.js?v=203",
+  "./styles.css?v=204",
+  "./app.js?v=204",
+  "./image-fallback.js?v=204",
   "./manifest.webmanifest",
   "./assets/icon.svg",
 ];
